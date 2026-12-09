@@ -16,6 +16,7 @@ import {
   generateSPSSSyntaxScript,
   generateGraphPadPrismFormat,
 } from '@/lib/exportGenerators';
+import { buildUepgExcelWorkbookBuffer } from '@/lib/exportExcelUepg';
 import {
   parseStudyProtocol,
   StudyProtocolConfig,
@@ -2244,7 +2245,68 @@ function DashboardContent() {
     }
   };
 
-  // Exportação Clínica Principal no Padrão da Planilha Modelo UEPG (6 seções: Geral, SGU, WID, SD VAS, IG VAS, EEO)
+  // Exportação Principal em Excel (.XLSX) Fiel ao Modelo UEPG (6 abas separadas e formatadas com fórmulas)
+  const exportToExcel = async () => {
+    if (!project) return;
+    try {
+      const participantsData = project.participants.map((p) => ({
+        researchCode: p.researchCode,
+        fullName: !isBlindedUser ? p.patient.fullName : null,
+        biologicalSex: p.patient.biologicalSex,
+        dateOfBirth: p.patient.dateOfBirth,
+        status: p.status,
+        group: p.group,
+        sessions: p.sessions?.map((s) => ({
+          sessionNumber: s.sessionNumber,
+          sessionDate: s.sessionDate,
+          shadeRight: s.shadeRight,
+          shadeLeft: s.shadeLeft,
+          painScore0h: s.painScore0h,
+          painScore1h: s.painScore1h,
+          painScore24h: s.painScore24h,
+          painScore48h: s.painScore48h,
+          gingivalIrritation: s.gingivalIrritation,
+          adverseEvents: s.adverseEvents,
+          notes: s.notes,
+        })),
+        responses: p.responses?.map((r) => ({
+          id: r.id,
+          formId: r.formId,
+          answersJson: r.answersJson,
+          submittedAt: r.submittedAt,
+        })),
+      }));
+
+      const buffer = await buildUepgExcelWorkbookBuffer(project.name, participantsData, {
+        includeParticipantName: !isBlindedUser,
+        forms: (project.forms || []).map((f) => ({
+          id: f.id,
+          title: f.title,
+          questionsJson: f.questionsJson,
+        })),
+      });
+
+      const blob = new Blob([buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute(
+        'download',
+        `planilha_modelo_uepg_${project.name.toLowerCase().replace(/[^a-z0-9]/g, '_')}_${new Date().toISOString().slice(0, 10)}.xlsx`
+      );
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('Erro ao gerar planilha Excel:', err);
+      alert('Não foi possível gerar a planilha Excel (.xlsx). Tente novamente.');
+    }
+  };
+
+  // Exportação Clínica em CSV (6 seções: Geral, SGU, WID, SD VAS, IG VAS, EEO)
   const exportToCSV = () => {
     if (!project) return;
     const participantsData = project.participants.map((p) => ({
@@ -4067,14 +4129,14 @@ function DashboardContent() {
                 </div>
 
                 <div className="flex items-center space-x-2 shrink-0">
-                  {/* Botão Primário: Exportar Planilha Modelo UEPG em CSV */}
+                  {/* Botão Primário: Exportar Planilha Excel (.XLSX) Modelo UEPG */}
                   <button
-                    onClick={exportToCSV}
-                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center space-x-1.5"
-                    title="Exportar planilha modelo do grupo UEPG em 6 seções (Geral, SGU, WID, SD VAS, IG VAS, EEO) com Média e DP (.CSV)"
+                    onClick={exportToExcel}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center space-x-1.5"
+                    title="Exportar planilha Excel (.XLSX) com as 6 abas formatadas do modelo UEPG (Geral, SGU, WID FINAL, SD VAS, IG VAS, EEO) e fórmulas automáticas"
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Exportar dados (.CSV)</span>
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>Exportar Excel (.XLSX)</span>
                   </button>
 
                   {/* Dropdown de Exportações Especializadas para Softwares Estatísticos */}
@@ -4096,6 +4158,18 @@ function DashboardContent() {
                           Formatos para pacotes estatísticos
                         </div>
                         <div className="py-1">
+                          <button
+                            type="button"
+                            onClick={() => { exportToCSV(); setShowExportMenu(false); }}
+                            className="w-full text-left px-3.5 py-2 hover:bg-slate-50 flex items-center space-x-2.5 text-slate-700"
+                          >
+                            <Download className="w-4 h-4 text-blue-600 shrink-0" />
+                            <div>
+                              <div className="font-bold text-slate-800">Planilha modelo (.CSV)</div>
+                              <div className="text-[10px] text-slate-400">6 seções em texto separado por ponto-e-vírgula</div>
+                            </div>
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => { exportNumericCSV(); setShowExportMenu(false); }}
