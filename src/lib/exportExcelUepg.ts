@@ -20,6 +20,7 @@ import {
   getVitaSGU,
 } from './exportGenerators';
 import { parseColorAssessmentData } from './unlockProtocol';
+import { ChartSeries, getChartColor, renderChartToBase64Png } from './exportExcelCharts';
 
 const THIN_BORDER: Partial<ExcelJS.Borders> = {
   top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
@@ -268,6 +269,12 @@ function sdFormula(col: string, startRow: number, endRow: number): ExcelJS.CellF
   return { formula: `IF(COUNT(${col}${startRow}:${col}${endRow})<2,"",STDEV(${col}${startRow}:${col}${endRow}))` };
 }
 
+function calcNumericMean(values: Array<number | null | undefined>): number | null {
+  const nums = values.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  if (nums.length === 0) return null;
+  return nums.reduce((a, b) => a + b, 0) / nums.length;
+}
+
 /**
  * Gera o buffer binário (.xlsx) fiel ao modelo da Planilha do Grupo UEPG (6 abas).
  */
@@ -370,10 +377,16 @@ export async function buildUepgExcelWorkbookBuffer(
   ).map((width) => ({ width }));
 
   // ==========================================================================
-  // ABA 2: SGU (VITA CLASSICAL + VITA BLEACHEDGUIDE 3D-MASTER)
+  // ABA 2: SGU (VITA CLASSICAL + VITA BLEACHEDGUIDE 3D-MASTER + TABELA RESUMO + GRÁFICOS)
   // ==========================================================================
   const wsSgu = wb.addWorksheet('SGU');
   let sguRow = 1;
+  const sguMeanRefs: Array<{
+    groupName: string;
+    meanRowNum: number;
+    classicalMeans: Array<number | null>;
+    vita3dMeans: Array<number | null>;
+  }> = [];
 
   groupsToRender.forEach(([groupName, groupParticipants], gIdx) => {
     const shortCode = getShortGroupCode(groupName, gIdx);
@@ -399,28 +412,43 @@ export async function buildUepgExcelWorkbookBuffer(
     sguRow++;
 
     const dataStart = sguRow;
+    const vcCols: Array<Array<number | null>> = [[], [], [], []];
+    const v3Cols: Array<Array<number | null>> = [[], [], [], []];
+
     groupParticipants.forEach((p, idx) => {
       const tp = extractTimepointSessions(p);
+      const c0 = extractVitaClassicalSGU(tp.inicial);
+      const c1 = extractVitaClassicalSGU(tp.sessao1);
+      const c2 = extractVitaClassicalSGU(tp.sessao2);
+      const c3 = extractVitaClassicalSGU(tp.mes1);
+      vcCols[0].push(c0); vcCols[1].push(c1); vcCols[2].push(c2); vcCols[3].push(c3);
+
+      const v0 = extractVita3DSGU(tp.inicial);
+      const v1 = extractVita3DSGU(tp.sessao1);
+      const v2 = extractVita3DSGU(tp.sessao2);
+      const v3 = extractVita3DSGU(tp.mes1);
+      v3Cols[0].push(v0); v3Cols[1].push(v1); v3Cols[2].push(v2); v3Cols[3].push(v3);
+
       const r = wsSgu.getRow(sguRow);
       r.getCell(1).value = getParticipantLabel(p, includeName);
       r.getCell(2).value = idx + 1;
       r.getCell(3).value = shortCode;
-      r.getCell(4).value = extractVitaClassicalSGU(tp.inicial);
-      r.getCell(5).value = extractVitaClassicalSGU(tp.sessao1);
+      r.getCell(4).value = c0;
+      r.getCell(5).value = c1;
       r.getCell(6).value = { formula: `IF(AND(D${sguRow}<>"",E${sguRow}<>""),D${sguRow}-E${sguRow},"")` };
-      r.getCell(7).value = extractVitaClassicalSGU(tp.sessao2);
+      r.getCell(7).value = c2;
       r.getCell(8).value = { formula: `IF(AND(D${sguRow}<>"",G${sguRow}<>""),D${sguRow}-G${sguRow},"")` };
-      r.getCell(9).value = extractVitaClassicalSGU(tp.mes1);
+      r.getCell(9).value = c3;
       r.getCell(10).value = { formula: `IF(AND(D${sguRow}<>"",I${sguRow}<>""),D${sguRow}-I${sguRow},"")` };
 
       r.getCell(11).value = idx + 1;
       r.getCell(12).value = shortCode;
-      r.getCell(13).value = extractVita3DSGU(tp.inicial);
-      r.getCell(14).value = extractVita3DSGU(tp.sessao1);
+      r.getCell(13).value = v0;
+      r.getCell(14).value = v1;
       r.getCell(15).value = { formula: `IF(AND(M${sguRow}<>"",N${sguRow}<>""),M${sguRow}-N${sguRow},"")` };
-      r.getCell(16).value = extractVita3DSGU(tp.sessao2);
+      r.getCell(16).value = v2;
       r.getCell(17).value = { formula: `IF(AND(M${sguRow}<>"",P${sguRow}<>""),M${sguRow}-P${sguRow},"")` };
-      r.getCell(18).value = extractVita3DSGU(tp.mes1);
+      r.getCell(18).value = v3;
       r.getCell(19).value = { formula: `IF(AND(M${sguRow}<>"",R${sguRow}<>""),M${sguRow}-R${sguRow},"")` };
 
       styleDataRow(r, 1, 19, idx % 2 === 1, [1]);
@@ -428,6 +456,7 @@ export async function buildUepgExcelWorkbookBuffer(
     });
     const dataEnd = sguRow - 1;
 
+    const meanRowNum = sguRow;
     const meanR = wsSgu.getRow(sguRow);
     meanR.getCell(1).value = 'Média';
     for (const cIdx of [4, 5, 6, 7, 8, 9, 10, 13, 14, 15, 16, 17, 18, 19]) {
@@ -437,6 +466,13 @@ export async function buildUepgExcelWorkbookBuffer(
     }
     styleSummaryRow(meanR, 1, 19, true);
     sguRow++;
+
+    sguMeanRefs.push({
+      groupName,
+      meanRowNum,
+      classicalMeans: vcCols.map(calcNumericMean),
+      vita3dMeans: v3Cols.map(calcNumericMean),
+    });
 
     const sdR = wsSgu.getRow(sguRow);
     sdR.getCell(1).value = 'DP';
@@ -449,7 +485,95 @@ export async function buildUepgExcelWorkbookBuffer(
     sguRow += 2;
   });
 
-  wsSgu.columns = [26, 9, 13, 10, 11, 9, 11, 9, 10, 9, 9, 13, 10, 11, 9, 11, 9, 10, 9].map((width) => ({ width }));
+  // Tabela-Resumo Dinâmica na lateral direita da aba SGU (Colunas V..Z)
+  wsSgu.mergeCells(1, 22, 1, 26);
+  wsSgu.getCell(1, 22).value = 'RESUMO DE MÉDIAS — SGU (PARA GRÁFICOS)';
+  styleBanner(wsSgu.getCell(1, 22), HEADER_FILL_NAVY);
+  const sguSumHead = wsSgu.getRow(2);
+  ['Escala / Grupo', 'Inicial', '1ª Sessão', '2ª Sessão', '1 Mês'].forEach((h, i) => {
+    sguSumHead.getCell(22 + i).value = h;
+  });
+  styleSubHeader(sguSumHead, 22, 26);
+
+  let sumRow = 3;
+  sguMeanRefs.forEach((ref) => {
+    const rVC = wsSgu.getRow(sumRow);
+    rVC.getCell(22).value = `Vita Classical — ${ref.groupName}`;
+    rVC.getCell(23).value = { formula: `D${ref.meanRowNum}` };
+    rVC.getCell(24).value = { formula: `E${ref.meanRowNum}` };
+    rVC.getCell(25).value = { formula: `G${ref.meanRowNum}` };
+    rVC.getCell(26).value = { formula: `I${ref.meanRowNum}` };
+    for (let c = 23; c <= 26; c++) rVC.getCell(c).numFmt = '0.0';
+    styleDataRow(rVC, 22, 26, sumRow % 2 === 0, [22]);
+    sumRow++;
+  });
+  sguMeanRefs.forEach((ref) => {
+    const r3D = wsSgu.getRow(sumRow);
+    r3D.getCell(22).value = `Vita Bleachedguide 3D — ${ref.groupName}`;
+    r3D.getCell(23).value = { formula: `M${ref.meanRowNum}` };
+    r3D.getCell(24).value = { formula: `N${ref.meanRowNum}` };
+    r3D.getCell(25).value = { formula: `P${ref.meanRowNum}` };
+    r3D.getCell(26).value = { formula: `R${ref.meanRowNum}` };
+    for (let c = 23; c <= 26; c++) r3D.getCell(c).numFmt = '0.0';
+    styleDataRow(r3D, 22, 26, sumRow % 2 === 0, [22]);
+    sumRow++;
+  });
+
+  // Gerar e embutir Gráficos (Linha + Barras) na própria aba SGU abaixo da tabela-resumo
+  const sguChartSeries: ChartSeries[] = [
+    ...sguMeanRefs.map((ref, idx) => ({
+      name: `Classical — ${ref.groupName}`,
+      color: getChartColor(idx),
+      values: ref.classicalMeans,
+    })),
+    ...sguMeanRefs.map((ref, idx) => ({
+      name: `Bleachedguide 3D — ${ref.groupName}`,
+      color: getChartColor(idx + 2),
+      values: ref.vita3dMeans,
+    })),
+  ];
+
+  const sguLinePng = renderChartToBase64Png({
+    type: 'line',
+    title: 'Evolução de Cor (SGU) — Comparação entre Grupos',
+    subtitle: 'VITA Classical (1–16) e VITA Bleachedguide 3D-MASTER (1–29)',
+    yAxisLabel: 'Média SGU',
+    categories: ['Inicial', '1ª Sessão', '2ª Sessão', '1 Mês'],
+    series: sguChartSeries,
+    width: 620,
+    height: 340,
+  });
+
+  const sguBarPng = renderChartToBase64Png({
+    type: 'bar',
+    title: 'Comparação de Cor (SGU) — Barras por Tempo',
+    subtitle: 'VITA Classical e VITA Bleachedguide 3D-MASTER',
+    yAxisLabel: 'Média SGU',
+    categories: ['Inicial', '1ª Sessão', '2ª Sessão', '1 Mês'],
+    series: sguChartSeries,
+    width: 620,
+    height: 340,
+  });
+
+  if (sguLinePng) {
+    const imgId = wb.addImage({ base64: sguLinePng, extension: 'png' });
+    wsSgu.addImage(imgId, {
+      tl: { col: 21, row: sumRow + 1 },
+      ext: { width: 580, height: 320 },
+    });
+  }
+  if (sguBarPng) {
+    const imgId = wb.addImage({ base64: sguBarPng, extension: 'png' });
+    wsSgu.addImage(imgId, {
+      tl: { col: 21, row: sumRow + 19 },
+      ext: { width: 580, height: 320 },
+    });
+  }
+
+  wsSgu.columns = [
+    26, 9, 13, 10, 11, 9, 11, 9, 10, 9, 9, 13, 10, 11, 9, 11, 9, 10, 9,
+    3, 3, 34, 11, 11, 11, 11,
+  ].map((width) => ({ width }));
 
   // ==========================================================================
   // ABA 3: WID FINAL (ESPECTROFOTOMETRIA VITA EASYSHADE)
@@ -836,6 +960,157 @@ export async function buildUepgExcelWorkbookBuffer(
   });
 
   wsEeo.columns = [26, 9, 13, ...Array(27).fill(9)].map((width) => ({ width }));
+
+  // ==========================================================================
+  // ABA 7: GRÁFICOS (PAINEL COMPLETO COM OS 6 GRÁFICOS DO MODELO UEPG)
+  // ==========================================================================
+  const wsCharts = wb.addWorksheet('GRÁFICOS');
+  wsCharts.mergeCells(1, 1, 1, 18);
+  wsCharts.getCell(1, 1).value = `PAINEL DE GRÁFICOS CLÍNICOS — ${projectName}`;
+  styleBanner(wsCharts.getCell(1, 1), HEADER_FILL_NAVY);
+  wsCharts.getRow(1).height = 26;
+
+  // Coletar médias para gráficos WID, SD VAS, IG VAS e EEO
+  const widSeries: ChartSeries[] = groupsToRender.map(([gName, gList], gIdx) => {
+    const w0: Array<number | null> = [];
+    const w1: Array<number | null> = [];
+    const w2: Array<number | null> = [];
+    const w3: Array<number | null> = [];
+    gList.forEach((p) => {
+      const tp = extractTimepointSessions(p);
+      const l0 = extractEasyshadeLAB(tp.inicial);
+      const l1 = extractEasyshadeLAB(tp.sessao1);
+      const l2 = extractEasyshadeLAB(tp.sessao2);
+      const l3 = extractEasyshadeLAB(tp.mes1);
+      w0.push(l0 ? calculateWID(l0.L, l0.a, l0.b) : null);
+      w1.push(l1 ? calculateWID(l1.L, l1.a, l1.b) : null);
+      w2.push(l2 ? calculateWID(l2.L, l2.a, l2.b) : null);
+      w3.push(l3 ? calculateWID(l3.L, l3.a, l3.b) : null);
+    });
+    return {
+      name: gName,
+      color: getChartColor(gIdx),
+      values: [calcNumericMean(w0), calcNumericMean(w1), calcNumericMean(w2), calcNumericMean(w3)],
+    };
+  });
+
+  const sdSeries: ChartSeries[] = groupsToRender.map(([gName, gList], gIdx) => {
+    const cols: Array<Array<number | null>> = [[], [], [], [], [], []];
+    gList.forEach((p) => {
+      const { s1Raw, s2Raw } = extractTimepointSessions(p);
+      cols[0].push(s1Raw?.painScore0h ?? null);
+      cols[1].push(s1Raw?.painScore24h ?? null);
+      cols[2].push(s1Raw?.painScore48h ?? null);
+      cols[3].push(s2Raw?.painScore0h ?? null);
+      cols[4].push(s2Raw?.painScore24h ?? null);
+      cols[5].push(s2Raw?.painScore48h ?? null);
+    });
+    return {
+      name: gName,
+      color: getChartColor(gIdx),
+      values: cols.map(calcNumericMean),
+    };
+  });
+
+  const igSeries: ChartSeries[] = groupsToRender.map(([gName, gList], gIdx) => {
+    const s1Vals: Array<number | null> = [];
+    const s2Vals: Array<number | null> = [];
+    gList.forEach((p) => {
+      const { s1Raw, s2Raw } = extractTimepointSessions(p);
+      s1Vals.push(getNumericGingivalScore(s1Raw?.gingivalIrritation));
+      s2Vals.push(getNumericGingivalScore(s2Raw?.gingivalIrritation));
+    });
+    return {
+      name: gName,
+      color: getChartColor(gIdx),
+      values: [calcNumericMean(s1Vals), calcNumericMean(s2Vals)],
+    };
+  });
+
+  const eeoSeries: ChartSeries[] = [];
+  groupsToRender.forEach(([gName, gList], gIdx) => {
+    const initCols: Array<Array<number | null>> = Array.from({ length: 8 }, () => []);
+    const finalCols: Array<Array<number | null>> = Array.from({ length: 8 }, () => []);
+    gList.forEach((p) => {
+      const { inicial, final } = extractEEOScores(p, forms);
+      for (let q = 0; q < 8; q++) {
+        initCols[q].push(inicial[q]);
+        finalCols[q].push(final[q]);
+      }
+    });
+    eeoSeries.push({
+      name: `${gName} — Inicial`,
+      color: getChartColor(gIdx * 2),
+      values: initCols.map(calcNumericMean),
+    });
+    eeoSeries.push({
+      name: `${gName} — Final`,
+      color: getChartColor(gIdx * 2 + 1),
+      values: finalCols.map(calcNumericMean),
+    });
+  });
+
+  const widLinePng = renderChartToBase64Png({
+    type: 'line',
+    title: 'Índice de Clareamento (WID) — Evolução por Grupo',
+    subtitle: 'Espectrofotometria VITA Easyshade (WID = 0,511L − 2,324a − 1,100b)',
+    yAxisLabel: 'Média WID',
+    categories: ['Inicial', '1ª Sessão', '2ª Sessão', '1 Mês'],
+    series: widSeries,
+    width: 620,
+    height: 340,
+  });
+
+  const sdBarPng = renderChartToBase64Png({
+    type: 'bar',
+    title: 'Sensibilidade Dentária (SD VAS 0–10)',
+    subtitle: 'Média de intensidade dolorosa por sessão e tempo',
+    yAxisLabel: 'EVA (0–10)',
+    categories: ['1ª Imed.', '1ª 24h', '1ª 48h', '2ª Imed.', '2ª 24h', '2ª 48h'],
+    series: sdSeries,
+    width: 620,
+    height: 340,
+  });
+
+  const igBarPng = renderChartToBase64Png({
+    type: 'bar',
+    title: 'Irritação Gengival (IG VAS / Grau Clínico)',
+    subtitle: 'Média de escore por sessão',
+    yAxisLabel: 'Escore Médio',
+    categories: ['1ª Sessão', '2ª Sessão'],
+    series: igSeries,
+    width: 620,
+    height: 340,
+  });
+
+  const eeoBarPng = renderChartToBase64Png({
+    type: 'bar',
+    title: 'Escala Estética Orofacial (EEO / OES)',
+    subtitle: 'Comparação Inicial vs Final por Questão (Q1 a Q8)',
+    yAxisLabel: 'Escore (0–10)',
+    categories: ['Q1', 'Q2', 'Q3', 'Q4', 'Q5', 'Q6', 'Q7', 'Q8'],
+    series: eeoSeries,
+    width: 620,
+    height: 340,
+  });
+
+  const chartGrid: Array<{ png: string | null; col: number; row: number }> = [
+    { png: sguLinePng, col: 0, row: 2 },
+    { png: sguBarPng, col: 9, row: 2 },
+    { png: widLinePng, col: 0, row: 20 },
+    { png: sdBarPng, col: 9, row: 20 },
+    { png: igBarPng, col: 0, row: 38 },
+    { png: eeoBarPng, col: 9, row: 38 },
+  ];
+
+  for (const item of chartGrid) {
+    if (!item.png) continue;
+    const imgId = wb.addImage({ base64: item.png, extension: 'png' });
+    wsCharts.addImage(imgId, {
+      tl: { col: item.col, row: item.row },
+      ext: { width: 580, height: 320 },
+    });
+  }
 
   return wb.xlsx.writeBuffer();
 }
