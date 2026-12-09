@@ -9,6 +9,7 @@ import { PatientDossierModal } from '@/components/PatientDossierModal';
 import { StudySidebar } from '@/components/StudySidebar';
 import {
   buildNumericCSVContent,
+  buildUepgTemplateCSV,
   generateCodebookMarkdown,
   generateCodebookText,
   generateRAnalysisScript,
@@ -2243,96 +2244,53 @@ function DashboardContent() {
     }
   };
 
-  // Exportação Clínica Principal: Desidentificada em conformidade com a LGPD (Apenas Código de Pesquisa)
+  // Exportação Clínica Principal no Padrão da Planilha Modelo UEPG (6 seções: Geral, SGU, WID, SD VAS, IG VAS, EEO)
   const exportToCSV = () => {
     if (!project) return;
-    const formHeaders = (project.forms || []).map(
-      (f) => `Status_${f.title.replace(/[^a-zA-Z0-9]/g, '_')}`
-    );
+    const participantsData = project.participants.map((p) => ({
+      researchCode: p.researchCode,
+      fullName: !isBlindedUser ? p.patient.fullName : null,
+      biologicalSex: p.patient.biologicalSex,
+      dateOfBirth: p.patient.dateOfBirth,
+      status: p.status,
+      group: p.group,
+      sessions: p.sessions?.map((s) => ({
+        sessionNumber: s.sessionNumber,
+        sessionDate: s.sessionDate,
+        shadeRight: s.shadeRight,
+        shadeLeft: s.shadeLeft,
+        painScore0h: s.painScore0h,
+        painScore1h: s.painScore1h,
+        painScore24h: s.painScore24h,
+        painScore48h: s.painScore48h,
+        gingivalIrritation: s.gingivalIrritation,
+        adverseEvents: s.adverseEvents,
+        notes: s.notes,
+      })),
+      responses: p.responses?.map((r) => ({
+        id: r.id,
+        formId: r.formId,
+        answersJson: r.answersJson,
+        submittedAt: r.submittedAt,
+      })),
+    }));
 
-    const headers = [
-      'Codigo_Pesquisa',
-      'Sexo',
-      'Ano_Nascimento',
-      'Status_Triagem',
-      'Ficha_Clinica_Concluida',
-      'Grupo_Alocado',
-      'S1_Data',
-      'S1_Cor_Dir',
-      'S1_Cor_Esq',
-      'S1_Dor_0h',
-      'S1_Dor_1h',
-      'S1_Dor_24h',
-      'S1_Dor_48h',
-      'S2_Data',
-      'S2_Cor_Dir',
-      'S2_Cor_Esq',
-      'S2_Dor_0h',
-      'S2_Dor_1h',
-      'S2_Dor_24h',
-      'S2_Dor_48h',
-      'R14d_Cor_Dir',
-      'R14d_Cor_Esq',
-      'R30d_Cor_Dir',
-      'R30d_Cor_Esq',
-      'Motivo_Exclusao',
-      ...formHeaders,
-    ];
-
-    const rows = project.participants.map((p) => {
-      const s1 = p.sessions?.find((s) => s.sessionNumber === 1);
-      const s2 = p.sessions?.find((s) => s.sessionNumber === 2);
-      const r14 = p.sessions?.find((s) => s.sessionNumber === 3);
-      const r30 = p.sessions?.find((s) => s.sessionNumber === 4);
-
-      const formCols = (project.forms || []).map((f) => {
-        const resp = p.responses?.find((r) => r.formId === f.id);
-        return resp ? 'CONCLUIDO' : 'PENDENTE';
-      });
-
-      const birthYear = p.patient.dateOfBirth
-        ? new Date(p.patient.dateOfBirth).getUTCFullYear() ||
-          new Date(p.patient.dateOfBirth).getFullYear()
-        : '';
-
-      return [
-        p.researchCode,
-        p.patient.biologicalSex,
-        birthYear,
-        p.status,
-        p.anamnesisDone ? 'SIM' : 'NAO',
-        `"${p.group || 'Nao Alocado'}"`,
-        s1?.sessionDate ? new Date(s1.sessionDate).toLocaleDateString('pt-BR') : '',
-        s1?.shadeRight || '',
-        s1?.shadeLeft || '',
-        s1?.painScore0h !== null && s1?.painScore0h !== undefined ? s1.painScore0h : '',
-        s1?.painScore1h !== null && s1?.painScore1h !== undefined ? s1.painScore1h : '',
-        s1?.painScore24h !== null && s1?.painScore24h !== undefined ? s1.painScore24h : '',
-        s1?.painScore48h !== null && s1?.painScore48h !== undefined ? s1.painScore48h : '',
-        s2?.sessionDate ? new Date(s2.sessionDate).toLocaleDateString('pt-BR') : '',
-        s2?.shadeRight || '',
-        s2?.shadeLeft || '',
-        s2?.painScore0h !== null && s2?.painScore0h !== undefined ? s2.painScore0h : '',
-        s2?.painScore1h !== null && s2?.painScore1h !== undefined ? s2.painScore1h : '',
-        s2?.painScore24h !== null && s2?.painScore24h !== undefined ? s2.painScore24h : '',
-        s2?.painScore48h !== null && s2?.painScore48h !== undefined ? s2.painScore48h : '',
-        r14?.shadeRight || '',
-        r14?.shadeLeft || '',
-        r30?.shadeRight || '',
-        r30?.shadeLeft || '',
-        `"${p.exclusionReason || ''}"`,
-        ...formCols,
-      ];
+    const csvContent = buildUepgTemplateCSV(project.name, participantsData, {
+      includeParticipantName: !isBlindedUser,
+      forms: (project.forms || []).map((f) => ({
+        id: f.id,
+        title: f.title,
+        questionsJson: f.questionsJson,
+      })),
     });
 
-    const csvContent = '\uFEFF' + [headers.join(';'), ...rows.map((r) => r.join(';'))].join('\r\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
     link.setAttribute(
       'download',
-      `pesquisa_${project.name.toLowerCase().replace(/[^a-z0-9]/g, '_')}_dados_clinicos_desidentificados.csv`
+      `planilha_modelo_uepg_${project.name.toLowerCase().replace(/[^a-z0-9]/g, '_')}_${new Date().toISOString().slice(0, 10)}.csv`
     );
     document.body.appendChild(link);
     link.click();
@@ -4109,11 +4067,11 @@ function DashboardContent() {
                 </div>
 
                 <div className="flex items-center space-x-2 shrink-0">
-                  {/* Botão Primário: Exportar Planilha Completa em CSV */}
+                  {/* Botão Primário: Exportar Planilha Modelo UEPG em CSV */}
                   <button
                     onClick={exportToCSV}
                     className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center space-x-1.5"
-                    title="Exportar planilha completa de dados clínicos desidentificados (.CSV)"
+                    title="Exportar planilha modelo do grupo UEPG em 6 seções (Geral, SGU, WID, SD VAS, IG VAS, EEO) com Média e DP (.CSV)"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>Exportar dados (.CSV)</span>

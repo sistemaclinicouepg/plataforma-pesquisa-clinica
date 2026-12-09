@@ -8,18 +8,21 @@ import { parseColorAssessmentData } from './unlockProtocol';
 
 export interface ExportDatasetParticipant {
   researchCode: string;
+  fullName?: string | null;
   biologicalSex: string;
   dateOfBirth?: string | null;
   status: string;
   group?: string | null;
   sessions?: Array<{
     sessionNumber: number;
+    sessionDate?: string | null;
     shadeRight?: string | null;
     shadeLeft?: string | null;
     painScore0h?: number | null;
     painScore1h?: number | null;
     painScore24h?: number | null;
     painScore48h?: number | null;
+    gingivalIrritation?: string | null;
     adverseEvents?: string | null;
     notes?: string | null;
   }>;
@@ -29,6 +32,17 @@ export interface ExportDatasetParticipant {
     answersJson: string;
     submittedAt?: string;
   }>;
+}
+
+export interface ExportTemplateForm {
+  id: string;
+  title: string;
+  questionsJson?: string | null;
+}
+
+export interface UepgTemplateCSVOptions {
+  includeParticipantName?: boolean;
+  forms?: ExportTemplateForm[];
 }
 
 const VITA_CLASSICAL_SHADES = [
@@ -801,4 +815,610 @@ C) VITA Easyshade Espectrofotômetro (Coordenadas CIELAB):
 - EVENTO_ADVERSO_S1 / S2: Presença de eventos adversos (0 = Ausente, 1 = Presente)
 - ANALGESICO_S1 / S2: Ingestão de analgésico de resgate (0 = Não, 1 = Sim)
 `;
+}
+
+// ============================================================================
+// EXPORTAÇÃO MODELO GRUPO DE PESQUISA UEPG (6 SEÇÕES EMPILHADAS EM CSV)
+// Baseado no padrão: Geral | SGU | WID FINAL | SD VAS | IG VAS | EEO
+// ============================================================================
+
+/**
+ * Índice de Clareamento para Odontologia (WID - Pérez et al., 2016)
+ * WID = 0.511*L* - 2.324*a* - 1.100*b*
+ */
+export function calculateWID(L: number, a: number, b: number): number {
+  return 0.511 * L - 2.324 * a - 1.1 * b;
+}
+
+/**
+ * Diferença de cor CIELAB 1976 (ΔEab)
+ */
+export function calculateDeltaEab(
+  L1: number,
+  a1: number,
+  b1: number,
+  L2: number,
+  a2: number,
+  b2: number
+): number {
+  const dL = L2 - L1;
+  const da = a2 - a1;
+  const db = b2 - b1;
+  return Math.sqrt(dL * dL + da * da + db * db);
+}
+
+/**
+ * Diferença de cor CIEDE2000 (ΔE00 - Sharma, Wu & Dalal, 2005; kL=kC=kH=1)
+ */
+export function calculateDeltaE2000(
+  L1: number,
+  a1: number,
+  b1: number,
+  L2: number,
+  a2: number,
+  b2: number
+): number {
+  const deg2rad = (deg: number) => (deg * Math.PI) / 180;
+  const rad2deg = (rad: number) => (rad * 180) / Math.PI;
+
+  const C1 = Math.sqrt(a1 * a1 + b1 * b1);
+  const C2 = Math.sqrt(a2 * a2 + b2 * b2);
+  const Cbar = (C1 + C2) / 2;
+  const Cbar7 = Math.pow(Cbar, 7);
+  const G = 0.5 * (1 - Math.sqrt(Cbar7 / (Cbar7 + Math.pow(25, 7))));
+
+  const a1p = (1 + G) * a1;
+  const a2p = (1 + G) * a2;
+  const C1p = Math.sqrt(a1p * a1p + b1 * b1);
+  const C2p = Math.sqrt(a2p * a2p + b2 * b2);
+
+  const hp = (b: number, ap: number) => {
+    if (b === 0 && ap === 0) return 0;
+    const angle = rad2deg(Math.atan2(b, ap));
+    return angle >= 0 ? angle : angle + 360;
+  };
+
+  const h1p = hp(b1, a1p);
+  const h2p = hp(b2, a2p);
+
+  const dLp = L2 - L1;
+  const dCp = C2p - C1p;
+
+  let dhp = 0;
+  if (C1p * C2p !== 0) {
+    const diff = h2p - h1p;
+    if (Math.abs(diff) <= 180) dhp = diff;
+    else if (diff > 180) dhp = diff - 360;
+    else dhp = diff + 360;
+  }
+
+  const dHp = 2 * Math.sqrt(C1p * C2p) * Math.sin(deg2rad(dhp / 2));
+
+  const Lbarp = (L1 + L2) / 2;
+  const Cbarp = (C1p + C2p) / 2;
+
+  let hbarp = h1p + h2p;
+  if (C1p * C2p !== 0) {
+    if (Math.abs(h1p - h2p) <= 180) hbarp = (h1p + h2p) / 2;
+    else if (h1p + h2p < 360) hbarp = (h1p + h2p + 360) / 2;
+    else hbarp = (h1p + h2p - 360) / 2;
+  }
+
+  const T =
+    1 -
+    0.17 * Math.cos(deg2rad(hbarp - 30)) +
+    0.24 * Math.cos(deg2rad(2 * hbarp)) +
+    0.32 * Math.cos(deg2rad(3 * hbarp + 6)) -
+    0.2 * Math.cos(deg2rad(4 * hbarp - 63));
+
+  const dTheta = 30 * Math.exp(-Math.pow((hbarp - 275) / 25, 2));
+  const Cbarp7 = Math.pow(Cbarp, 7);
+  const RC = 2 * Math.sqrt(Cbarp7 / (Cbarp7 + Math.pow(25, 7)));
+
+  const LbarpMinus50Sq = Math.pow(Lbarp - 50, 2);
+  const SL = 1 + (0.015 * LbarpMinus50Sq) / Math.sqrt(20 + LbarpMinus50Sq);
+  const SC = 1 + 0.045 * Cbarp;
+  const SH = 1 + 0.015 * Cbarp * T;
+  const RT = -Math.sin(deg2rad(2 * dTheta)) * RC;
+
+  const termL = dLp / SL;
+  const termC = dCp / SC;
+  const termH = dHp / SH;
+
+  return Math.sqrt(termL * termL + termC * termC + termH * termH + RT * termC * termH);
+}
+
+function csvEscapeCell(val: string | number | null | undefined): string {
+  if (val === null || val === undefined || val === '') return '';
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return '';
+    // Formato decimal brasileiro (vírgula) para abrir nativamente como número no Excel PT-BR com delimitador ';'
+    const rounded = Math.round(val * 100) / 100;
+    return String(rounded).replace('.', ',');
+  }
+  const str = String(val).replace(/\r?\n/g, ' ').trim();
+  if (str.includes(';') || str.includes('"')) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function calcMean(values: Array<number | null | undefined>): number | null {
+  const nums = values.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  if (nums.length === 0) return null;
+  return nums.reduce((acc, v) => acc + v, 0) / nums.length;
+}
+
+function calcSD(values: Array<number | null | undefined>): number | null {
+  const nums = values.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  if (nums.length < 2) return null;
+  const mean = nums.reduce((acc, v) => acc + v, 0) / nums.length;
+  const variance = nums.reduce((acc, v) => acc + Math.pow(v - mean, 2), 0) / (nums.length - 1);
+  return Math.sqrt(variance);
+}
+
+function getAgeYears(dateOfBirth?: string | null): number | null {
+  if (!dateOfBirth) return null;
+  const d = new Date(dateOfBirth);
+  if (Number.isNaN(d.getTime())) return null;
+  const diff = Date.now() - d.getTime();
+  return Math.floor(diff / (1000 * 60 * 60 * 24 * 365.25));
+}
+
+function getSexShort(biologicalSex?: string | null): string {
+  const s = (biologicalSex || '').trim().toLowerCase();
+  if (s.startsWith('m')) return 'M';
+  if (s.startsWith('f')) return 'F';
+  return biologicalSex || '';
+}
+
+function getNumericGingivalScore(val?: string | null): number | null {
+  if (!val) return null;
+  const trimmed = val.trim();
+  const parsed = Number(trimmed.replace(',', '.'));
+  if (!Number.isNaN(parsed) && trimmed !== '') return parsed;
+  const lower = trimmed.toLowerCase();
+  if (lower.includes('ausente') || lower === 'nenhuma' || lower === 'não' || lower === 'nao') return 0;
+  if (lower.includes('leve')) return 1;
+  if (lower.includes('moderad')) return 2;
+  if (lower.includes('sever') || lower.includes('intens')) return 3;
+  return null;
+}
+
+function extractTimepointSessions(p: ExportDatasetParticipant) {
+  const sessions = [...(p.sessions || [])].sort((a, b) => a.sessionNumber - b.sessionNumber);
+  const byNum = (n: number) => sessions.find((s) => s.sessionNumber === n);
+  const hasBaseline0 = Boolean(byNum(0));
+  return {
+    inicial: hasBaseline0 ? byNum(0) : byNum(1),
+    sessao1: hasBaseline0 ? byNum(1) : byNum(2),
+    sessao2: hasBaseline0 ? byNum(2) : byNum(3),
+    mes1: hasBaseline0 ? (byNum(4) || byNum(3)) : byNum(4),
+    s1Raw: byNum(1),
+    s2Raw: byNum(2),
+  };
+}
+
+function extractVitaClassicalSGU(session?: NonNullable<ExportDatasetParticipant['sessions']>[number]): number | null {
+  if (!session) return null;
+  if (session.shadeRight) {
+    const v = getVitaSGU(session.shadeRight);
+    if (v > 0) return v;
+  }
+  if (session.shadeLeft) {
+    const v = getVitaSGU(session.shadeLeft);
+    if (v > 0) return v;
+  }
+  const color = parseColorAssessmentData(session.notes);
+  const sgu = color?.vitaClassical?.sguRight ?? color?.vitaClassical?.sguLeft;
+  return typeof sgu === 'number' && sgu > 0 ? sgu : null;
+}
+
+function extractVita3DSGU(session?: NonNullable<ExportDatasetParticipant['sessions']>[number]): number | null {
+  if (!session) return null;
+  const color = parseColorAssessmentData(session.notes);
+  const sgu = color?.vita3D?.sguRight ?? color?.vita3D?.sguLeft;
+  return typeof sgu === 'number' && sgu > 0 ? sgu : null;
+}
+
+function extractEasyshadeLAB(
+  session?: NonNullable<ExportDatasetParticipant['sessions']>[number]
+): { L: number; a: number; b: number } | null {
+  if (!session) return null;
+  const color = parseColorAssessmentData(session.notes);
+  const e = color?.easyshade;
+  if (!e) return null;
+  if (e.rightL !== null && e.rightL !== undefined && e.rightA !== null && e.rightA !== undefined && e.rightB !== null && e.rightB !== undefined) {
+    return { L: Number(e.rightL), a: Number(e.rightA), b: Number(e.rightB) };
+  }
+  if (e.leftL !== null && e.leftL !== undefined && e.leftA !== null && e.leftA !== undefined && e.leftB !== null && e.leftB !== undefined) {
+    return { L: Number(e.leftL), a: Number(e.leftA), b: Number(e.leftB) };
+  }
+  return null;
+}
+
+function extractEEOScores(
+  p: ExportDatasetParticipant,
+  forms: ExportTemplateForm[]
+): { inicial: Array<number | null>; final: Array<number | null> } {
+  const empty = { inicial: Array(8).fill(null), final: Array(8).fill(null) };
+  const eeoFormIds = new Set(
+    forms
+      .filter((f) => /eeo|oes|est[eé]tic|satisfa[cç]/i.test(f.title))
+      .map((f) => f.id)
+  );
+  if (eeoFormIds.size === 0 || !p.responses || p.responses.length === 0) return empty;
+
+  const matching = p.responses
+    .filter((r) => eeoFormIds.has(r.formId))
+    .sort((a, b) => new Date(a.submittedAt || 0).getTime() - new Date(b.submittedAt || 0).getTime());
+
+  if (matching.length === 0) return empty;
+
+  const parseNumericAnswers = (answersJson: string): Array<number | null> => {
+    try {
+      const parsed = JSON.parse(answersJson || '{}');
+      const vals: Array<number | null> = [];
+      for (const v of Object.values(parsed)) {
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          vals.push(v);
+        } else if (typeof v === 'string' && v.trim() !== '') {
+          const n = Number(v.trim().replace(',', '.'));
+          if (!Number.isNaN(n)) vals.push(n);
+        }
+      }
+      const padded = vals.slice(0, 8);
+      while (padded.length < 8) padded.push(null);
+      return padded;
+    } catch {
+      return Array(8).fill(null);
+    }
+  };
+
+  const inicial = parseNumericAnswers(matching[0].answersJson);
+  const final = matching.length > 1 ? parseNumericAnswers(matching[matching.length - 1].answersJson) : Array(8).fill(null);
+  return { inicial, final };
+}
+
+/**
+ * Gera o CSV completo no padrão da Planilha Modelo do Grupo de Pesquisa UEPG
+ * com as 6 seções empilhadas: Geral, SGU, WID FINAL, SD VAS, IG VAS e EEO,
+ * agrupadas por tratamento/grupo com cálculo automático de Média e DP.
+ */
+export function buildUepgTemplateCSV(
+  projectName: string,
+  participants: ExportDatasetParticipant[],
+  options: UepgTemplateCSVOptions = {}
+): string {
+  const includeName = Boolean(options.includeParticipantName);
+  const forms = options.forms || [];
+  const lines: string[] = [];
+  const pushRow = (cells: Array<string | number | null | undefined>) => {
+    lines.push(cells.map(csvEscapeCell).join(';'));
+  };
+
+  // Agrupar participantes por tratamento (ex: Grupo A, Grupo B, Não Alocado)
+  const groupMap = new Map<string, ExportDatasetParticipant[]>();
+  for (const p of participants) {
+    const key = (p.group || 'Não Alocado').trim();
+    if (!groupMap.has(key)) groupMap.set(key, []);
+    groupMap.get(key)!.push(p);
+  }
+  const sortedGroups = Array.from(groupMap.entries()).sort(([a], [b]) => {
+    if (a === 'Não Alocado') return 1;
+    if (b === 'Não Alocado') return -1;
+    return a.localeCompare(b, 'pt-BR');
+  });
+
+  // Cabeçalho institucional do arquivo
+  pushRow([`PLANILHA MODELO DE PESQUISA CLÍNICA UEPG - ${projectName}`]);
+  pushRow([`Gerado em: ${new Date().toLocaleDateString('pt-BR')} ${new Date().toLocaleTimeString('pt-BR')}`, `Total de Participantes: ${participants.length}`, includeName ? 'Modo: Identificado (Pesquisador)' : 'Modo: Desidentificado (GCP/CEP)']);
+  pushRow([]);
+
+  // ==========================================================================
+  // SEÇÃO 1: GERAL
+  // ==========================================================================
+  pushRow(['=== SEÇÃO 1: GERAL (DADOS DEMOGRÁFICOS E RANDOMIZAÇÃO) ===']);
+  const groupSummary = sortedGroups.map(([g, list]) => `${g}: ${list.length}`);
+  pushRow(['Resumo por Grupo:', ...groupSummary]);
+
+  const geralHeader = includeName
+    ? ['Número', 'Código', 'Nome', 'Idade', 'Gênero', 'Randomização / Tratamento', 'Status']
+    : ['Número', 'Código', 'Idade', 'Gênero', 'Randomização / Tratamento', 'Status'];
+  pushRow(geralHeader);
+
+  participants.forEach((p, idx) => {
+    const age = getAgeYears(p.dateOfBirth);
+    const base = includeName
+      ? [idx + 1, p.researchCode, p.fullName || '', age, getSexShort(p.biologicalSex), p.group || 'Não Alocado', p.status]
+      : [idx + 1, p.researchCode, age, getSexShort(p.biologicalSex), p.group || 'Não Alocado', p.status];
+    pushRow(base);
+  });
+
+  const allAges = participants.map((p) => getAgeYears(p.dateOfBirth));
+  pushRow(
+    includeName
+      ? ['', 'Média', '', calcMean(allAges), '', '', '']
+      : ['', 'Média', calcMean(allAges), '', '', '']
+  );
+  pushRow(
+    includeName
+      ? ['', 'DP', '', calcSD(allAges), '', '', '']
+      : ['', 'DP', calcSD(allAges), '', '', '']
+  );
+  pushRow([]);
+
+  // ==========================================================================
+  // SEÇÃO 2: SGU (ESCALA VITA CLASSICAL + VITA BLEACHEDGUIDE 3D-MASTER)
+  // ==========================================================================
+  pushRow(['=== SEÇÃO 2: SGU (ESCALA VITA CLASSICAL E VITA BLEACHEDGUIDE 3D-MASTER) ===']);
+
+  const idHeaders = includeName ? ['Código', 'Nome', 'Número', 'Tratamento'] : ['Código', 'Número', 'Tratamento'];
+  const idPadLen = idHeaders.length;
+
+  for (const [groupName, groupParticipants] of sortedGroups) {
+    pushRow([`ESCALA VITA CLASSICAL - ${groupName}`, ...Array(idPadLen + 6).fill(''), `ESCALA VITA BLEACHEDGUIDE 3D - ${groupName}`]);
+    pushRow([
+      ...idHeaders,
+      'INICIAL', '1ª SESSÃO', 'ΔSGU1', '2ª SESSÃO', 'ΔSGU2', '1 MÊS', 'ΔSGU3',
+      '',
+      'INICIAL (3D)', '1ª SESSÃO (3D)', 'ΔSGU1 (3D)', '2ª SESSÃO (3D)', 'ΔSGU2 (3D)', '1 MÊS (3D)', 'ΔSGU3 (3D)',
+    ]);
+
+    const cols: Array<Array<number | null>> = Array.from({ length: 14 }, () => []);
+
+    groupParticipants.forEach((p, idx) => {
+      const tp = extractTimepointSessions(p);
+      const cInit = extractVitaClassicalSGU(tp.inicial);
+      const cS1 = extractVitaClassicalSGU(tp.sessao1);
+      const cS2 = extractVitaClassicalSGU(tp.sessao2);
+      const cM1 = extractVitaClassicalSGU(tp.mes1);
+      const cD1 = cInit !== null && cS1 !== null ? cInit - cS1 : null;
+      const cD2 = cInit !== null && cS2 !== null ? cInit - cS2 : null;
+      const cD3 = cInit !== null && cM1 !== null ? cInit - cM1 : null;
+
+      const vInit = extractVita3DSGU(tp.inicial);
+      const vS1 = extractVita3DSGU(tp.sessao1);
+      const vS2 = extractVita3DSGU(tp.sessao2);
+      const vM1 = extractVita3DSGU(tp.mes1);
+      const vD1 = vInit !== null && vS1 !== null ? vInit - vS1 : null;
+      const vD2 = vInit !== null && vS2 !== null ? vInit - vS2 : null;
+      const vD3 = vInit !== null && vM1 !== null ? vInit - vM1 : null;
+
+      const vals = [cInit, cS1, cD1, cS2, cD2, cM1, cD3, vInit, vS1, vD1, vS2, vD2, vM1, vD3];
+      vals.forEach((v, i) => cols[i].push(v));
+
+      const idCells = includeName
+        ? [p.researchCode, p.fullName || '', idx + 1, groupName]
+        : [p.researchCode, idx + 1, groupName];
+
+      pushRow([...idCells, ...vals.slice(0, 7), '', ...vals.slice(7)]);
+    });
+
+    const meanLabel = [...Array(idPadLen - 1).fill(''), 'Média'];
+    const sdLabel = [...Array(idPadLen - 1).fill(''), 'DP'];
+    pushRow([...meanLabel, ...cols.slice(0, 7).map(calcMean), '', ...cols.slice(7).map(calcMean)]);
+    pushRow([...sdLabel, ...cols.slice(0, 7).map(calcSD), '', ...cols.slice(7).map(calcSD)]);
+    pushRow([]);
+  }
+
+  // ==========================================================================
+  // SEÇÃO 3: WID FINAL (ESPECTROFOTOMETRIA VITA EASYSHADE - CIELAB, WID, ΔEab, ΔE00)
+  // ==========================================================================
+  pushRow(['=== SEÇÃO 3: WID FINAL (ESPECTROFOTOMETRIA VITA EASYSHADE - CIELAB / WID / ΔEab / ΔE00) ===']);
+  pushRow(['Constantes WID (Pérez et al.):', 'kL = 0,511', 'ka = 2,324', 'kb = 1,100', 'Fórmula: WID = 0,511*L - 2,324*a - 1,100*b']);
+
+  for (const [groupName, groupParticipants] of sortedGroups) {
+    pushRow([`GRUPO: ${groupName}`]);
+    pushRow([
+      ...idHeaders,
+      'L_Inicial', 'a_Inicial', 'b_Inicial', 'WID_Inicial',
+      'L_1ªSessão', 'a_1ªSessão', 'b_1ªSessão', 'WID_1ªSessão', 'ΔEab_1ªSessão', 'ΔE00_1ªSessão',
+      'L_2ªSessão', 'a_2ªSessão', 'b_2ªSessão', 'WID_2ªSessão', 'ΔEab_2ªSessão', 'ΔE00_2ªSessão',
+      'L_1Mês', 'a_1Mês', 'b_1Mês', 'WID_1Mês', 'ΔEab_1Mês', 'ΔE00_1Mês',
+    ]);
+
+    const cols: Array<Array<number | null>> = Array.from({ length: 22 }, () => []);
+
+    groupParticipants.forEach((p, idx) => {
+      const tp = extractTimepointSessions(p);
+      const lab0 = extractEasyshadeLAB(tp.inicial);
+      const lab1 = extractEasyshadeLAB(tp.sessao1);
+      const lab2 = extractEasyshadeLAB(tp.sessao2);
+      const lab3 = extractEasyshadeLAB(tp.mes1);
+
+      const wid0 = lab0 ? calculateWID(lab0.L, lab0.a, lab0.b) : null;
+
+      const wid1 = lab1 ? calculateWID(lab1.L, lab1.a, lab1.b) : null;
+      const dEab1 = lab0 && lab1 ? calculateDeltaEab(lab0.L, lab0.a, lab0.b, lab1.L, lab1.a, lab1.b) : null;
+      const dE001 = lab0 && lab1 ? calculateDeltaE2000(lab0.L, lab0.a, lab0.b, lab1.L, lab1.a, lab1.b) : null;
+
+      const wid2 = lab2 ? calculateWID(lab2.L, lab2.a, lab2.b) : null;
+      const dEab2 = lab0 && lab2 ? calculateDeltaEab(lab0.L, lab0.a, lab0.b, lab2.L, lab2.a, lab2.b) : null;
+      const dE002 = lab0 && lab2 ? calculateDeltaE2000(lab0.L, lab0.a, lab0.b, lab2.L, lab2.a, lab2.b) : null;
+
+      const wid3 = lab3 ? calculateWID(lab3.L, lab3.a, lab3.b) : null;
+      const dEab3 = lab0 && lab3 ? calculateDeltaEab(lab0.L, lab0.a, lab0.b, lab3.L, lab3.a, lab3.b) : null;
+      const dE003 = lab0 && lab3 ? calculateDeltaE2000(lab0.L, lab0.a, lab0.b, lab3.L, lab3.a, lab3.b) : null;
+
+      const vals: Array<number | null> = [
+        lab0?.L ?? null, lab0?.a ?? null, lab0?.b ?? null, wid0,
+        lab1?.L ?? null, lab1?.a ?? null, lab1?.b ?? null, wid1, dEab1, dE001,
+        lab2?.L ?? null, lab2?.a ?? null, lab2?.b ?? null, wid2, dEab2, dE002,
+        lab3?.L ?? null, lab3?.a ?? null, lab3?.b ?? null, wid3, dEab3, dE003,
+      ];
+      vals.forEach((v, i) => cols[i].push(v));
+
+      const idCells = includeName
+        ? [p.researchCode, p.fullName || '', idx + 1, groupName]
+        : [p.researchCode, idx + 1, groupName];
+      pushRow([...idCells, ...vals]);
+    });
+
+    const meanLabel = [...Array(idPadLen - 1).fill(''), 'Média'];
+    const sdLabel = [...Array(idPadLen - 1).fill(''), 'DP'];
+    pushRow([...meanLabel, ...cols.map(calcMean)]);
+    pushRow([...sdLabel, ...cols.map(calcSD)]);
+    pushRow([]);
+  }
+
+  // ==========================================================================
+  // SEÇÃO 4: SD VAS (SENSIBILIDADE DENTÁRIA - EVA 0-10)
+  // ==========================================================================
+  pushRow(['=== SEÇÃO 4: SD VAS (SENSIBILIDADE DENTÁRIA - ESCALA VISUAL ANALÓGICA 0-10) ===']);
+
+  for (const [groupName, groupParticipants] of sortedGroups) {
+    pushRow([`GRUPO: ${groupName}`]);
+    pushRow([
+      ...idHeaders,
+      'S1_Imediato (0h)', 'S1_1h', 'S1_24h', 'S1_48h',
+      'S2_Imediato (0h)', 'S2_1h', 'S2_24h', 'S2_48h',
+      'MAIOR ESCORE', 'Risco (0=Não / 1=Sim)',
+    ]);
+
+    const cols: Array<Array<number | null>> = Array.from({ length: 10 }, () => []);
+
+    groupParticipants.forEach((p, idx) => {
+      const { s1Raw, s2Raw } = extractTimepointSessions(p);
+      const scores: Array<number | null> = [
+        s1Raw?.painScore0h ?? null,
+        s1Raw?.painScore1h ?? null,
+        s1Raw?.painScore24h ?? null,
+        s1Raw?.painScore48h ?? null,
+        s2Raw?.painScore0h ?? null,
+        s2Raw?.painScore1h ?? null,
+        s2Raw?.painScore24h ?? null,
+        s2Raw?.painScore48h ?? null,
+      ];
+      const validScores = scores.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+      const maxScore = validScores.length > 0 ? Math.max(...validScores) : null;
+      const risk = maxScore !== null ? (maxScore > 0 ? 1 : 0) : null;
+
+      const vals = [...scores, maxScore, risk];
+      vals.forEach((v, i) => cols[i].push(v));
+
+      const idCells = includeName
+        ? [p.researchCode, p.fullName || '', idx + 1, groupName]
+        : [p.researchCode, idx + 1, groupName];
+      pushRow([...idCells, ...vals]);
+    });
+
+    const riskValues = cols[9].filter((v): v is number => v !== null);
+    const riskPct = riskValues.length > 0 ? `${Math.round((riskValues.reduce((a, b) => a + b, 0) / riskValues.length) * 1000) / 10}%` : '';
+
+    const meanLabel = [...Array(idPadLen - 1).fill(''), 'Média'];
+    const sdLabel = [...Array(idPadLen - 1).fill(''), 'DP'];
+    pushRow([...meanLabel, ...cols.slice(0, 9).map(calcMean), riskPct ? `Risco: ${riskPct}` : '']);
+    pushRow([...sdLabel, ...cols.slice(0, 9).map(calcSD), '']);
+    pushRow([]);
+  }
+
+  // ==========================================================================
+  // SEÇÃO 5: IG VAS (IRRITAÇÃO GENGIVAL - EVA / GRAU CLÍNICO)
+  // ==========================================================================
+  pushRow(['=== SEÇÃO 5: IG VAS (IRRITAÇÃO GENGIVAL - ESCALA / GRAU CLÍNICO) ===']);
+
+  for (const [groupName, groupParticipants] of sortedGroups) {
+    pushRow([`GRUPO: ${groupName}`]);
+    pushRow([
+      ...idHeaders,
+      'S1_IG_Grau', 'S1_IG_Escore',
+      'S2_IG_Grau', 'S2_IG_Escore',
+      'MAIOR ESCORE', 'Risco (0=Não / 1=Sim)',
+    ]);
+
+    const numCols: Array<Array<number | null>> = Array.from({ length: 4 }, () => []);
+
+    groupParticipants.forEach((p, idx) => {
+      const { s1Raw, s2Raw } = extractTimepointSessions(p);
+      const s1Text = s1Raw?.gingivalIrritation || '';
+      const s2Text = s2Raw?.gingivalIrritation || '';
+      const s1Num = getNumericGingivalScore(s1Text);
+      const s2Num = getNumericGingivalScore(s2Text);
+
+      const valid = [s1Num, s2Num].filter((v): v is number => v !== null);
+      const maxScore = valid.length > 0 ? Math.max(...valid) : null;
+      const risk = maxScore !== null ? (maxScore > 0 ? 1 : 0) : null;
+
+      numCols[0].push(s1Num);
+      numCols[1].push(s2Num);
+      numCols[2].push(maxScore);
+      numCols[3].push(risk);
+
+      const idCells = includeName
+        ? [p.researchCode, p.fullName || '', idx + 1, groupName]
+        : [p.researchCode, idx + 1, groupName];
+      pushRow([...idCells, s1Text, s1Num, s2Text, s2Num, maxScore, risk]);
+    });
+
+    const riskValues = numCols[3].filter((v): v is number => v !== null);
+    const riskPct = riskValues.length > 0 ? `${Math.round((riskValues.reduce((a, b) => a + b, 0) / riskValues.length) * 1000) / 10}%` : '';
+
+    const meanLabel = [...Array(idPadLen - 1).fill(''), 'Média'];
+    const sdLabel = [...Array(idPadLen - 1).fill(''), 'DP'];
+    pushRow([...meanLabel, '', calcMean(numCols[0]), '', calcMean(numCols[1]), calcMean(numCols[2]), riskPct ? `Risco: ${riskPct}` : '']);
+    pushRow([...sdLabel, '', calcSD(numCols[0]), '', calcSD(numCols[1]), calcSD(numCols[2]), '']);
+    pushRow([]);
+  }
+
+  // ==========================================================================
+  // SEÇÃO 6: EEO (ESCALA ESTÉTICA OROFACIAL / OES - 8 QUESTÕES)
+  // ==========================================================================
+  pushRow(['=== SEÇÃO 6: EEO / OES (ESCALA ESTÉTICA OROFACIAL - 8 ITENS: INICIAL, FINAL E Δ) ===']);
+
+  for (const [groupName, groupParticipants] of sortedGroups) {
+    pushRow([`GRUPO: ${groupName}`]);
+    const eeoHeaders: string[] = [...idHeaders];
+    for (let q = 1; q <= 8; q++) {
+      eeoHeaders.push(`Q${q}_Inicial`, `Q${q}_Final`, `Q${q}_Δ`);
+    }
+    eeoHeaders.push('Total_Inicial', 'Total_Final', 'Total_Δ');
+    pushRow(eeoHeaders);
+
+    const cols: Array<Array<number | null>> = Array.from({ length: 27 }, () => []);
+
+    groupParticipants.forEach((p, idx) => {
+      const { inicial, final } = extractEEOScores(p, forms);
+      const vals: Array<number | null> = [];
+      let sumInit = 0;
+      let countInit = 0;
+      let sumFinal = 0;
+      let countFinal = 0;
+
+      for (let q = 0; q < 8; q++) {
+        const vi = inicial[q];
+        const vf = final[q];
+        const vd = vi !== null && vf !== null ? vf - vi : null;
+        vals.push(vi, vf, vd);
+        if (vi !== null) {
+          sumInit += vi;
+          countInit++;
+        }
+        if (vf !== null) {
+          sumFinal += vf;
+          countFinal++;
+        }
+      }
+
+      const totInit = countInit > 0 ? sumInit : null;
+      const totFinal = countFinal > 0 ? sumFinal : null;
+      const totDelta = totInit !== null && totFinal !== null ? totFinal - totInit : null;
+      vals.push(totInit, totFinal, totDelta);
+
+      vals.forEach((v, i) => cols[i].push(v));
+
+      const idCells = includeName
+        ? [p.researchCode, p.fullName || '', idx + 1, groupName]
+        : [p.researchCode, idx + 1, groupName];
+      pushRow([...idCells, ...vals]);
+    });
+
+    const meanLabel = [...Array(idPadLen - 1).fill(''), 'Média'];
+    const sdLabel = [...Array(idPadLen - 1).fill(''), 'DP'];
+    pushRow([...meanLabel, ...cols.map(calcMean)]);
+    pushRow([...sdLabel, ...cols.map(calcSD)]);
+    pushRow([]);
+  }
+
+  return '\uFEFF' + lines.join('\r\n');
 }
