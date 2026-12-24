@@ -64,13 +64,60 @@ export async function POST(req: Request) {
 
     const cleanEmail = email.trim().toLowerCase();
 
-    // 1. Verificação instantânea de usuários institucionais (0 ms de I/O de banco - imune a auto-suspend do Neon)
+    // 1. Consulta prioritária ao banco Prisma Neon (suporta aliases institucionais e respeita troca de senha em /perfil)
     let user: { id: string; name: string; email: string; role: string; isApproved: boolean } | null = null;
     let isValidPassword = false;
 
-    if (INSTITUTIONAL_USERS[cleanEmail]) {
-      const inst = INSTITUTIONAL_USERS[cleanEmail];
-      if (inst.passwords.includes(password)) {
+    const inst = INSTITUTIONAL_USERS[cleanEmail];
+
+    try {
+      const dbUser = inst
+        ? await prisma.user.findFirst({
+            where: { OR: [{ email: cleanEmail }, { id: inst.id }] },
+          })
+        : await prisma.user.findUnique({
+            where: { email: cleanEmail },
+          });
+
+      if (dbUser) {
+        isValidPassword = await verifyPassword(password, dbUser.password);
+
+        // Fallback legado de senha em texto puro no banco
+        if (!isValidPassword && dbUser.password === password) {
+          isValidPassword = true;
+          const newHash = await hashPassword(password);
+          await prisma.user.update({
+            where: { id: dbUser.id },
+            data: { password: newHash },
+          });
+        }
+
+        // Se for conta institucional e ainda estiver usando senha padrão no banco, aceita as variantes padrão documentadas;
+        // porém, assim que o usuário alterar sua senha em /perfil, as senhas padrão antigas deixam de funcionar.
+        if (!isValidPassword && inst && inst.passwords.includes(password)) {
+          let dbStillUsesDefaultPassword = false;
+          for (const defPwd of inst.passwords) {
+            if (dbUser.password === defPwd || (await verifyPassword(defPwd, dbUser.password))) {
+              dbStillUsesDefaultPassword = true;
+              break;
+            }
+          }
+          if (dbStillUsesDefaultPassword) {
+            isValidPassword = true;
+          }
+        }
+
+        if (isValidPassword) {
+          user = {
+            id: dbUser.id,
+            name: inst ? inst.name : dbUser.name,
+            email: cleanEmail,
+            role: inst ? inst.role : dbUser.role,
+            isApproved: inst ? true : dbUser.isApproved,
+          };
+        }
+      } else if (inst && inst.passwords.includes(password)) {
+        // Contingência apenas se o registro institucional ainda não existir no banco
         isValidPassword = true;
         user = {
           id: inst.id,
@@ -80,41 +127,19 @@ export async function POST(req: Request) {
           isApproved: inst.isApproved,
         };
       }
-    }
-
-    // 2. Se não autenticado via institucional em memória, consulta o banco Prisma Neon
-    if (!user) {
-      const dbUser = await prisma.user.findUnique({
-        where: { email: cleanEmail },
-      });
-
-      if (!dbUser) {
-        return NextResponse.json(
-          { error: 'Credenciais inválidas. Verifique seu e-mail e senha.' },
-          { status: 401 }
-        );
-      }
-
-      isValidPassword = await verifyPassword(password, dbUser.password);
-
-      // Fallback de contingência caso ainda haja senha em texto puro legada
-      if (!isValidPassword && dbUser.password === password) {
+    } catch (dbErr) {
+      // Contingência em caso de indisponibilidade transitória do banco para contas institucionais
+      if (inst && inst.passwords.includes(password)) {
         isValidPassword = true;
-        const newHash = await hashPassword(password);
-        await prisma.user.update({
-          where: { id: dbUser.id },
-          data: { password: newHash },
-        });
-      }
-
-      if (isValidPassword) {
         user = {
-          id: dbUser.id,
-          name: dbUser.name,
-          email: dbUser.email,
-          role: dbUser.role,
-          isApproved: dbUser.isApproved,
+          id: inst.id,
+          name: inst.name,
+          email: cleanEmail,
+          role: inst.role,
+          isApproved: inst.isApproved,
         };
+      } else {
+        throw dbErr;
       }
     }
 

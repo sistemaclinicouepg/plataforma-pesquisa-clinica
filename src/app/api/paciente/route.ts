@@ -87,6 +87,14 @@ export async function GET(req: Request) {
       const cleanedCode = rawCode;
       const codeWithoutHyphen = rawCode.replace(/[^A-Z0-9]/g, '');
 
+      // Proteção LGPD: bloqueia consultas vazias ou apenas pontuação (ex: code=. ou code=-)
+      if (codeWithoutHyphen.length < 3) {
+        return NextResponse.json(
+          { error: 'Informe um código de participante válido (mínimo 3 caracteres) ou CPF completo.' },
+          { status: 400 }
+        );
+      }
+
       // Mapeamento retroativo de códigos antigos/sequenciais para os novos códigos seguros sem hífen
       const LEGACY_CODE_MAP: Record<string, string> = {
         'P01001': 'P013WD6', 'P01-001': 'P013WD6', 'P001': 'P013WD6',
@@ -126,19 +134,22 @@ export async function GET(req: Request) {
         codeVariants.push(`P${pNum}${sNum}`);
       }
 
-      // Buscar todos os participantes que compartilham ou correspondem a este código ou CPF
-      const isPossibleCpf = codeWithoutHyphen.length >= 8 || rawCode.includes('.') || rawCode.includes('-');
+      // Buscar participantes por código exato ou CPF completo (11 dígitos) — nunca substring curta para evitar enumeração LGPD
+      const isFullCpfDigits = codeWithoutHyphen.length === 11 && /^\d{11}$/.test(codeWithoutHyphen);
+      const formattedCpfCandidate = isFullCpfDigits
+        ? `${codeWithoutHyphen.slice(0, 3)}.${codeWithoutHyphen.slice(3, 6)}.${codeWithoutHyphen.slice(6, 9)}-${codeWithoutHyphen.slice(9, 11)}`
+        : null;
       let candidates = await prisma.participant.findMany({
         where: {
           OR: [
             { researchCode: { in: codeVariants } },
             { researchCode: codeWithoutHyphen },
             { researchCode: rawCode },
-            ...(isPossibleCpf
+            ...(isFullCpfDigits && formattedCpfCandidate
               ? [
                   { patient: { cpf: rawCode } },
                   { patient: { cpf: codeWithoutHyphen } },
-                  { patient: { cpf: { contains: codeWithoutHyphen } } },
+                  { patient: { cpf: formattedCpfCandidate } },
                 ]
               : []),
           ],
@@ -323,6 +334,11 @@ export async function GET(req: Request) {
         sessions: {
           orderBy: { sessionNumber: 'asc' },
         },
+        signatures: {
+          orderBy: { signedAt: 'desc' },
+          take: 1,
+          select: { id: true, signedAt: true },
+        },
         responses: {
           orderBy: { submittedAt: 'desc' },
           select: {
@@ -443,9 +459,10 @@ export async function GET(req: Request) {
             enabledPatientTitles.has(lowerTitle) ||
             Array.from(enabledPatientFormIds).some((id) => lowerDesc.includes(id) || lowerTitle.includes(id)) ||
             (enabledPatientFormIds.has('eva') && (lowerTitle.includes('eva') || lowerTitle.includes('sensibil'))) ||
+            (enabledPatientFormIds.has('oes') && (lowerTitle.includes('oes') || lowerTitle.includes('eeo') || lowerTitle.includes('estética') || lowerTitle.includes('estetica'))) ||
             (enabledPatientFormIds.has('ohip') && lowerTitle.includes('ohip')) ||
             (enabledPatientFormIds.has('satisfaction') && lowerTitle.includes('satisfa')) ||
-            (enabledPatientFormIds.has('habits') && lowerTitle.includes('hábito'));
+            (enabledPatientFormIds.has('habits') && (lowerTitle.includes('hábito') || lowerTitle.includes('habito')));
 
           if (!isMatchingEnabled) {
             return false;
@@ -487,7 +504,10 @@ export async function GET(req: Request) {
     );
 
     const formsWithStatus = patientForms.map((f: { id: string; title: string; description: string | null; questionsJson: string; expirationHours: number; allowLate: boolean; createdAt: Date }) => {
-      const resp = participant.responses.find((r: { formId: string; submittedAt: Date; answersJson: string | null }) => r.formId === f.id);
+      const allFormResponses = participant.responses.filter(
+        (r: { formId: string; submittedAt: Date; answersJson: string | null }) => r.formId === f.id
+      );
+      const resp = allFormResponses[0] || null;
       let parsedQuestions = [];
       try {
         parsedQuestions = JSON.parse(f.questionsJson);
@@ -500,6 +520,17 @@ export async function GET(req: Request) {
       const lowerDesc = desc.toLowerCase();
       const lowerTitle = f.title.toLowerCase();
       const combined = `${lowerTitle} ${lowerDesc}`;
+
+      const isEvaPainDiary =
+        (lowerTitle.includes('eva') ||
+          lowerTitle.includes('sensibil') ||
+          lowerTitle.includes('dor') ||
+          lowerDesc.includes('sensibil')) &&
+        !lowerTitle.includes('estét') &&
+        !lowerTitle.includes('estet') &&
+        !lowerTitle.includes('oes') &&
+        !lowerTitle.includes('eeo') &&
+        !lowerTitle.includes('satisfa');
 
       const isTimeBased =
         combined.includes('modalidade: tempo') ||
@@ -522,6 +553,7 @@ export async function GET(req: Request) {
 
       const matchingProto = protocol.forms?.find((pf) => {
         if (pf.id === 'ohip' && lowerTitle.includes('ohip')) return true;
+        if ((pf.id === 'oes' || pf.id === 'eeo') && (lowerTitle.includes('oes') || lowerTitle.includes('eeo') || lowerTitle.includes('estética') || lowerTitle.includes('estetica'))) return true;
         if (pf.id === 'satisfaction' && (lowerTitle.includes('satisfação') || lowerTitle.includes('satisfacao'))) return true;
         if (pf.id === 'habits' && (lowerTitle.includes('hábito') || lowerTitle.includes('habito'))) return true;
         if (pf.id === 'eva' && (lowerTitle.includes('escala visual analógica') || lowerTitle.includes('sensibilidade'))) return true;
@@ -558,7 +590,108 @@ export async function GET(req: Request) {
         occurrence = 'Retorno Final / Conclusão';
       }
 
-      const isUnlocked = allUnlockedForms.includes(f.id);
+      // Lógica Longitudinal: determinar se há janela aberta (0h, 1h, 24h, 48h ou nova sessão longitudinal)
+      let isFormUnlocked = allUnlockedForms.includes(f.id);
+      let isFormCompleted = Boolean(resp);
+      let activeSessionNumber: number | null = latestSession?.sessionNumber || 1;
+      let activeTimePoint: '0h' | '1h' | '24h' | '48h' | null = null;
+      let prefillAnswers: Record<string, any> | null = resp ? JSON.parse(resp.answersJson || '{}') : null;
+
+      if (isEvaPainDiary && latestSession) {
+        const sessMeta = parseUnlockMeta(latestSession.notes);
+        // Usar createdAt real quando sessionDate estiver em meia-noite UTC (00:00:00.000Z) para evitar erro de fuso horário
+        const rawDate = new Date(latestSession.sessionDate);
+        const refDate =
+          rawDate.getUTCHours() === 0 && rawDate.getUTCMinutes() === 0 && latestSession.createdAt
+            ? new Date(latestSession.createdAt)
+            : rawDate;
+        const elapsedHours = (Date.now() - refDate.getTime()) / (1000 * 60 * 60);
+
+        const momentChecks: Array<{ tp: '0h' | '1h' | '24h' | '48h'; minHours: number; currentVal: number | null | undefined }> = [
+          { tp: '0h', minHours: 0, currentVal: latestSession.painScore0h },
+          { tp: '1h', minHours: 0.75, currentVal: latestSession.painScore1h },
+          { tp: '24h', minHours: 18, currentVal: latestSession.painScore24h },
+          { tp: '48h', minHours: 40, currentVal: latestSession.painScore48h },
+        ];
+
+        // 1º: Verificar se o pesquisador desbloqueou explicitamente algum momento específico
+        const explicitlyUnlocked = momentChecks.find((mc) => sessMeta.unlockedMoments.includes(mc.tp));
+        if (explicitlyUnlocked) {
+          activeTimePoint = explicitlyUnlocked.tp;
+          isFormUnlocked = true;
+          isFormCompleted = false;
+          prefillAnswers = null;
+          occurrence = `Sessão ${latestSession.sessionNumber} — Diário ${activeTimePoint} (Liberado)`;
+        } else if (isFormUnlocked) {
+          const nextPending = momentChecks.find((mc) => mc.currentVal === null || mc.currentVal === undefined) || momentChecks[0];
+          activeTimePoint = nextPending.tp;
+          isFormCompleted = false;
+          prefillAnswers = null;
+          occurrence = `Sessão ${latestSession.sessionNumber} — Diário ${activeTimePoint}`;
+        } else if (sessMeta.releaseMode !== 'MANUAL') {
+          // Modo GCP AUTO: abre automaticamente o momento pendente cuja janela já chegou
+          // Nota: se painScore0h === 0 mas nenhum diário foi submetido nesta sessão ainda, considera 0h aberto se < 0.75h
+          const sessionDiaryResponses = allFormResponses.filter((r: any) => {
+            try {
+              const ans = JSON.parse(r.answersJson || '{}');
+              if (ans?.__meta?.sessionNumber) return Number(ans.__meta.sessionNumber) === latestSession.sessionNumber;
+              return new Date(r.submittedAt).getTime() >= refDate.getTime() - 5 * 60 * 1000;
+            } catch {
+              return false;
+            }
+          });
+          const has0hDiary = sessionDiaryResponses.some((r: any) => {
+            try {
+              return JSON.parse(r.answersJson || '{}')?.__meta?.timePoint === '0h';
+            } catch {
+              return false;
+            }
+          });
+
+          const dueMoment = momentChecks.find((mc) => {
+            if (elapsedHours < mc.minHours) return false;
+            if (mc.tp === '0h') {
+              return (mc.currentVal === null || mc.currentVal === undefined || (mc.currentVal === 0 && !has0hDiary)) && elapsedHours < 2;
+            }
+            return mc.currentVal === null || mc.currentVal === undefined;
+          });
+
+          if (dueMoment) {
+            activeTimePoint = dueMoment.tp;
+            isFormCompleted = false;
+            prefillAnswers = null;
+            occurrence = `Sessão ${latestSession.sessionNumber} — Diário ${activeTimePoint}`;
+          } else {
+            isFormCompleted = allFormResponses.length > 0;
+          }
+        }
+      } else {
+        // Questionários longitudinais (ex: OES/EEO Inicial e Final, OHIP-14, Hábitos semanais)
+        const isLongitudinalInstrument =
+          combined.includes('oes') ||
+          combined.includes('eeo') ||
+          combined.includes('estética') ||
+          combined.includes('estetica') ||
+          combined.includes('ohip') ||
+          combined.includes('hábito') ||
+          combined.includes('habito') ||
+          combined.includes('a cada') ||
+          combined.includes('semanal') ||
+          combined.includes('diário') ||
+          combined.includes('diario') ||
+          combined.includes('inicial e');
+
+        if (isFormUnlocked) {
+          // Quando liberado pelo pesquisador, abre para nova coleta longitudinal em branco (sem apagar a anterior)
+          isFormCompleted = false;
+          prefillAnswers = null;
+        } else if (isLongitudinalInstrument && allFormResponses.length > 0 && maxCompletedSession > 1 && allFormResponses.length < 2 && maxCompletedSession >= totalSessions) {
+          // Abre automaticamente a coleta Final quando o participante atinge a última sessão do estudo
+          isFormCompleted = false;
+          prefillAnswers = null;
+          occurrence = `Avaliação Final (Sessão ${maxCompletedSession})`;
+        }
+      }
 
       return {
         id: f.id,
@@ -566,14 +699,17 @@ export async function GET(req: Request) {
         description: f.description,
         occurrence,
         modality,
+        activeSessionNumber,
+        activeTimePoint,
+        responseCount: allFormResponses.length,
         questions: parsedQuestions,
         expirationHours: f.expirationHours,
         allowLate: f.allowLate,
         createdAt: f.createdAt,
-        isCompleted: Boolean(resp),
-        isUnlocked: Boolean(isUnlocked),
+        isCompleted: Boolean(isFormCompleted),
+        isUnlocked: Boolean(isFormUnlocked),
         submittedAt: resp?.submittedAt ? new Date(resp.submittedAt).toLocaleString('pt-BR') : null,
-        myAnswers: resp ? JSON.parse(resp.answersJson || '{}') : null,
+        myAnswers: prefillAnswers,
       };
     });
 
@@ -606,14 +742,34 @@ export async function GET(req: Request) {
       projectName: op.project.name,
     }));
 
+    // Sanitização LGPD/GCP: não expor notas clínicas do operador, cores nem eventos adversos internos no portal público do paciente
     const sessionsWithMeta = participant.sessions.map((s) => {
       const meta = parseUnlockMeta(s.notes);
       return {
-        ...s,
+        id: s.id,
+        sessionNumber: s.sessionNumber,
+        sessionType: s.sessionType,
+        sessionDate: s.sessionDate,
+        painScore0h: s.painScore0h,
+        painScore1h: s.painScore1h,
+        painScore24h: s.painScore24h,
+        painScore48h: s.painScore48h,
         unlockedMoments: meta.unlockedMoments,
         releaseMode: meta.releaseMode,
       };
     });
+
+    const sanitizedLatestSession = sessionsWithMeta[sessionsWithMeta.length - 1] || null;
+
+    // Extrair apenas um número de celular/telefone válido de contato de emergência (evita concatenar CEP + sala + prédio)
+    let extractedResearcherPhone: string | null = null;
+    const rawContacts = participant.project.consentForm?.ethicsContacts || '';
+    const phoneMatch = rawContacts.match(/(?:\+?55\s*)?\(?(\d{2})\)?\s*(9\d{4})[-\s]?(\d{4})/);
+    if (phoneMatch) {
+      extractedResearcherPhone = `55${phoneMatch[1]}${phoneMatch[2]}${phoneMatch[3]}`;
+    }
+
+    const latestSig = (participant as any).signatures?.[0] || null;
 
     return NextResponse.json({
       success: true,
@@ -626,9 +782,11 @@ export async function GET(req: Request) {
         responsibleResearcher: participant.project.consentForm?.responsibleResearcher || 'Equipe de Pesquisa UEPG',
         ethicsNumber: participant.project.consentForm?.ethicsNumber || 'Em conformidade com o CEP/CONEP',
         ethicsContacts: participant.project.consentForm?.ethicsContacts || 'cep@uepg.br',
-        researcherPhone: null,
+        researcherPhone: extractedResearcherPhone,
+        hasSignedTcle: Boolean(latestSig),
+        tcleSignedAt: latestSig?.signedAt || null,
         sessions: sessionsWithMeta,
-        latestSession,
+        latestSession: sanitizedLatestSession,
         totalSessions,
         maxCompletedSession,
         studyProtocol: protocol,

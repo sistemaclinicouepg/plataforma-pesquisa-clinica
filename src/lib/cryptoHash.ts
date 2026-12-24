@@ -8,16 +8,27 @@ export type SignatureHashPayload = {
   signatureData: string;
   isAssent?: boolean;
   guardianCpf?: string | null;
+  guardianSignatureData?: string | null;
+  documentContent?: string | null;
 };
 
 /**
  * Gera um hash criptográfico seguro SHA-256 para o Termo de Consentimento (TCLE/TALE),
- * garantindo integridade e não-repúdio conforme Resolução CNS 466/2012 e Lei 13.709/2018 (LGPD).
+ * garantindo integridade documental e não-repúdio conforme Resolução CNS 466/2012 e Lei 13.709/2018 (LGPD).
  */
 export function generateSignatureHash(payload: SignatureHashPayload): string {
-  const normalizedDate = payload.signedAt instanceof Date 
-    ? payload.signedAt.toISOString() 
-    : new Date(payload.signedAt).toISOString();
+  const normalizedDate =
+    payload.signedAt instanceof Date
+      ? payload.signedAt.toISOString()
+      : new Date(payload.signedAt).toISOString();
+
+  const sigDigest = createHash('sha256').update(payload.signatureData || '').digest('hex');
+  const guardianSigDigest = payload.guardianSignatureData
+    ? createHash('sha256').update(payload.guardianSignatureData).digest('hex')
+    : '';
+  const contentDigest = payload.documentContent
+    ? createHash('sha256').update(payload.documentContent).digest('hex')
+    : '';
 
   const dataToHash = [
     payload.participantId,
@@ -26,9 +37,10 @@ export function generateSignatureHash(payload: SignatureHashPayload): string {
     payload.consentFormId,
     payload.isAssent ? 'TALE' : 'TCLE',
     (payload.guardianCpf || '').replace(/\D/g, ''),
-    // Hasheamos os primeiros e últimos 50 caracteres do base64 do traçado para compacidade e robustez
-    payload.signatureData.slice(0, 100) + payload.signatureData.slice(-100),
-    'UEPG-PESQUISA-CLINICA-CNS466-LGPD'
+    sigDigest,
+    guardianSigDigest,
+    contentDigest,
+    'UEPG-PESQUISA-CLINICA-CNS466-LGPD',
   ].join('|');
 
   return createHash('sha256').update(dataToHash).digest('hex');

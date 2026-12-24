@@ -41,7 +41,7 @@ export const STANDARD_PRESETS: Record<string, PresetQuestionnaireDef> = {
         minLabel: '0.0 - Sem dor ou desconforto',
         maxLabel: '10.0 - Pior dor imaginável',
         required: true,
-        observation: 'Deslize a barra contínua de 0 a 10 de acordo com sua percepção.',
+        observation: 'Deslize o cursor ao longo da barra entre "Sem dor" e "Pior dor imaginável" de acordo com sua percepção.',
         enableGateQuestion: true,
         gateQuestionTitle: 'Você teve dor ou sensibilidade?',
       },
@@ -220,12 +220,33 @@ export const STANDARD_PRESETS: Record<string, PresetQuestionnaireDef> = {
       },
     ],
   },
+
+  oes: {
+    id: 'oes',
+    title: 'Escala Estética Orofacial (OES / EEO - 8 itens)',
+    description: 'Modalidade: SESSAO | Frequência: Avaliação Inicial e Retorno Final | Ocorrência: Baseline e 1 Mês | Avaliação validada da percepção estética orofacial em 8 dimensões.',
+    frequency: 'Inicial e Retorno Final',
+    modality: 'SESSION',
+    questions: [
+      { id: 'oes_1', type: 'vas', title: '1. Como você avalia a aparência do seu rosto?', required: true, minLabel: 'Muito insatisfeito', maxLabel: 'Muito satisfeito' },
+      { id: 'oes_2', type: 'vas', title: '2. Como você avalia a aparência do seu perfil facial?', required: true, minLabel: 'Muito insatisfeito', maxLabel: 'Muito satisfeito' },
+      { id: 'oes_3', type: 'vas', title: '3. Como você avalia a aparência da sua boca (sorriso, lábios e dentes visíveis)?', required: true, minLabel: 'Muito insatisfeito', maxLabel: 'Muito satisfeito' },
+      { id: 'oes_4', type: 'vas', title: '4. Como você avalia a aparência das fileiras e alinhamento dos seus dentes?', required: true, minLabel: 'Muito insatisfeito', maxLabel: 'Muito satisfeito' },
+      { id: 'oes_5', type: 'vas', title: '5. Como você avalia o formato dos seus dentes?', required: true, minLabel: 'Muito insatisfeito', maxLabel: 'Muito satisfeito' },
+      { id: 'oes_6', type: 'vas', title: '6. Como você avalia a cor dos seus dentes?', required: true, minLabel: 'Muito insatisfeito', maxLabel: 'Muito satisfeito' },
+      { id: 'oes_7', type: 'vas', title: '7. Como você avalia a aparência da sua gengiva?', required: true, minLabel: 'Muito insatisfeito', maxLabel: 'Muito satisfeito' },
+      { id: 'oes_8', type: 'vas', title: '8. De modo geral, qual a sua impressão sobre a aparência do seu rosto, boca e dentes?', required: true, minLabel: 'Muito insatisfeito', maxLabel: 'Muito satisfeito' },
+    ],
+  },
 };
 
 export function getStandardPreset(idOrKey: string): PresetQuestionnaireDef | null {
   const clean = idOrKey.toLowerCase().trim();
   if (clean === 'eva' || clean.includes('sensibilidade') || clean.includes('escala visual')) {
     return STANDARD_PRESETS.eva;
+  }
+  if (clean === 'oes' || clean === 'eeo' || clean.includes('estética orofacial') || clean.includes('estetica orofacial')) {
+    return STANDARD_PRESETS.oes;
   }
   if (clean === 'satisfaction' || clean.includes('satisfaç') || clean.includes('satisfacao')) {
     return STANDARD_PRESETS.satisfaction;

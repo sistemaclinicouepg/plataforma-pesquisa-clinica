@@ -116,6 +116,7 @@ function ResultadosContent() {
 
   const [project, setProject] = useState<ProjectData | null>(null);
   const [participant, setParticipant] = useState<ParticipantData | null>(null);
+  const [serverIsBlinded, setServerIsBlinded] = useState<boolean>(false);
   const [overrideBlindedView, setOverrideBlindedView] = useState<boolean | null>(null);
   const [unlockingAction, setUnlockingAction] = useState<string | null>(null);
   const [copiedTSV, setCopiedTSV] = useState(false);
@@ -141,6 +142,9 @@ function ResultadosContent() {
         if (projRes.ok) {
           const projData = await projRes.json();
           currentProj = projData.project;
+          if (typeof projData.isBlinded === 'boolean') {
+            setServerIsBlinded(projData.isBlinded);
+          }
           targetPart = (currentProj?.participants || []).find((p) => p.id === participantId) || null;
         }
       }
@@ -164,6 +168,9 @@ function ResultadosContent() {
         if (partRes.ok) {
           const partData = await partRes.json();
           targetPart = partData.participant;
+          if (typeof partData.isBlinded === 'boolean') {
+            setServerIsBlinded(partData.isBlinded);
+          }
           if (targetPart && (targetPart as any).project && !currentProj) {
             currentProj = (targetPart as any).project;
           }
@@ -290,9 +297,13 @@ function ResultadosContent() {
     window.open(`https://wa.me/${fullPhone}?text=${encodeURIComponent(text)}`, '_blank');
   };
 
-  // Processamento dos questionários
+  // Processamento dos questionários (se o servidor indicar avaliador cego real, trava o modo cego sem permitir desmascarar)
   const { allForms, parsedFormResponses, isCurrentBlinded } = useMemo(() => {
-    const isBlinded = overrideBlindedView !== null ? overrideBlindedView : (project?.isBlinded ?? false);
+    const isBlinded = serverIsBlinded
+      ? true
+      : overrideBlindedView !== null
+      ? overrideBlindedView
+      : (project?.isBlinded ?? false);
     const projectForms = project?.forms || [];
     const responses = participant?.responses || [];
 
@@ -355,6 +366,18 @@ function ResultadosContent() {
       let analgesicUsed: string | null = null;
       let painTypeVal: string | null = null;
 
+      const formTitleStr = matchingForm?.title || r.form?.title || 'Questionário Clínico';
+      const lowerFormTitle = formTitleStr.toLowerCase();
+      const isPainForm =
+        (lowerFormTitle.includes('eva') ||
+          lowerFormTitle.includes('sensibil') ||
+          lowerFormTitle.includes('dor')) &&
+        !lowerFormTitle.includes('oes') &&
+        !lowerFormTitle.includes('eeo') &&
+        !lowerFormTitle.includes('estét') &&
+        !lowerFormTitle.includes('estet') &&
+        !lowerFormTitle.includes('satisfa');
+
       questions.forEach((q, idx) => {
         const val = answers[q.id];
         if (val !== undefined && val !== null && val !== '') {
@@ -364,7 +387,9 @@ function ResultadosContent() {
           if (q.type === 'vas' || lowerTitle.includes('sensib') || lowerTitle.includes('dor')) {
             const num = Number(val);
             if (!isNaN(num)) {
-              extractedVas = num;
+              if (isPainForm) {
+                extractedVas = num;
+              }
               displayValue = `${num.toFixed(1)} / 10.0`;
             }
           } else if (q.type === 'likert' || q.type === 'choice') {
@@ -397,21 +422,30 @@ function ResultadosContent() {
       });
 
       if (items.length === 0 && Object.keys(answers).length > 0) {
-        Object.entries(answers).forEach(([key, val], idx) => {
-          items.push({
-            id: key,
-            title: `Item Respondido ${idx + 1} (${key})`,
-            type: 'text',
-            value: val,
-            displayValue: typeof val === 'object' ? JSON.stringify(val) : String(val),
+        Object.entries(answers)
+          .filter(([key]) => key !== '__meta')
+          .forEach(([key, val], idx) => {
+            items.push({
+              id: key,
+              title: `Item Respondido ${idx + 1} (${key})`,
+              type: 'text',
+              value: val,
+              displayValue: typeof val === 'object' ? JSON.stringify(val) : String(val),
+            });
           });
-        });
       }
+
+      const metaObj = answers?.__meta;
+      const metaLabel = metaObj?.timePoint
+        ? ` — Sessão ${metaObj.sessionNumber || 1} (${metaObj.timePoint})`
+        : metaObj?.occurrenceLabel
+        ? ` — ${metaObj.occurrenceLabel}`
+        : '';
 
       return {
         responseId: r.id,
         formId: r.formId,
-        formTitle: matchingForm?.title || r.form?.title || 'Questionário Clínico',
+        formTitle: `${formTitleStr}${metaLabel}`,
         formDescription: matchingForm?.description || r.form?.description || '',
         submittedAt: r.submittedAt,
         extractedVas,
@@ -469,7 +503,7 @@ function ResultadosContent() {
   }
 
   const sessions = participant.sessions || [];
-  const projectUrl = project?.id ? `/dashboard?id=${project.id}` : '/projetos';
+  const projectUrl = project?.id ? `/dashboard?projectId=${project.id}` : '/projetos';
 
   // Renderizador de célula de momento de dor (EVA)
   const renderMomentCell = (sess: any, m: '0h' | '1h' | '24h' | '48h', unlockMeta: any) => {
@@ -681,34 +715,41 @@ function ResultadosContent() {
               </div>
             </div>
 
-            {/* Simulador de Cegamento */}
-            <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-lg shrink-0">
-              <span className="text-[11px] font-bold text-slate-500 uppercase">Simular Papel:</span>
-              <button
-                type="button"
-                onClick={() => setOverrideBlindedView(false)}
-                className={`px-2.5 py-1 rounded text-xs font-bold transition flex items-center space-x-1 cursor-pointer ${
-                  !isCurrentBlinded
-                    ? 'bg-blue-600 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Eye className="w-3.5 h-3.5" />
-                <span>Não-Cego</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setOverrideBlindedView(true)}
-                className={`px-2.5 py-1 rounded text-xs font-bold transition flex items-center space-x-1 cursor-pointer ${
-                  isCurrentBlinded
-                    ? 'bg-amber-600 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Lock className="w-3.5 h-3.5" />
-                <span>Cego (Mascarado)</span>
-              </button>
-            </div>
+            {/* Simulador de Cegamento (disponível apenas para Coordenadores/Pesquisadores não-cegos; Avaliador Cego real fica travado) */}
+            {serverIsBlinded ? (
+              <div className="flex items-center gap-1.5 bg-amber-50 border border-amber-300 text-amber-900 px-3 py-1.5 rounded-lg shrink-0 text-xs font-bold">
+                <Lock className="w-3.5 h-3.5 text-amber-700" />
+                <span>Modo Avaliador Cego (GCP)</span>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-lg shrink-0">
+                <span className="text-[11px] font-bold text-slate-500 uppercase">Simular Papel:</span>
+                <button
+                  type="button"
+                  onClick={() => setOverrideBlindedView(false)}
+                  className={`px-2.5 py-1 rounded text-xs font-bold transition flex items-center space-x-1 cursor-pointer ${
+                    !isCurrentBlinded
+                      ? 'bg-blue-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Não-Cego</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOverrideBlindedView(true)}
+                  className={`px-2.5 py-1 rounded text-xs font-bold transition flex items-center space-x-1 cursor-pointer ${
+                    isCurrentBlinded
+                      ? 'bg-amber-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>Cego (Mascarado)</span>
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Abas Tabulares */}
@@ -1217,15 +1258,24 @@ function ResultadosContent() {
                                             {val === 'NA' ? 'NA (Não se aplica)' : `Nota ${val}`}
                                           </span>
                                         ) : q.type === 'boolean' ? (
-                                          <span
-                                            className={`inline-block px-2.5 py-0.5 rounded text-xs font-bold ${
-                                              val === 'Sim' || val === true
-                                                ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                                                : 'bg-slate-100 text-slate-700 border border-slate-300'
-                                            }`}
-                                          >
-                                            {val === 'Sim' || val === true ? 'Sim' : 'Não'}
-                                          </span>
+                                          (() => {
+                                            const isYes =
+                                              val === 'Sim' ||
+                                              val === 'sim' ||
+                                              val === true ||
+                                              val === 'true';
+                                            return (
+                                              <span
+                                                className={`inline-block px-2.5 py-0.5 rounded text-xs font-bold ${
+                                                  isYes
+                                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                                    : 'bg-slate-100 text-slate-700 border border-slate-300'
+                                                }`}
+                                              >
+                                                {isYes ? 'Sim' : 'Não'}
+                                              </span>
+                                            );
+                                          })()
                                         ) : (
                                           <span className="font-medium text-slate-800 text-xs">
                                             {String(val)}

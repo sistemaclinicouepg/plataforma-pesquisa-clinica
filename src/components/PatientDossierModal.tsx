@@ -69,6 +69,7 @@ interface PatientDossierModalProps {
   onEditAnamnesis?: (part: any) => void;
   onEditPatient?: (part: any) => void;
   onOpenSession?: (part: any, sessionNumber: number) => void;
+  onParticipantUpdated?: (partId: string, updatedAnamnesisData: string) => void;
   isBlindedUser?: boolean;
 }
 
@@ -81,6 +82,7 @@ export const PatientDossierModal: React.FC<PatientDossierModalProps> = ({
   onEditAnamnesis,
   onEditPatient,
   onOpenSession,
+  onParticipantUpdated,
   isBlindedUser = false,
 }) => {
   // Navegação pelas 4 abas solicitadas
@@ -112,9 +114,17 @@ export const PatientDossierModal: React.FC<PatientDossierModalProps> = ({
   // Expandir respostas dos questionários
   const [expandedResponseIds, setExpandedResponseIds] = useState<Record<string, boolean>>({});
 
+  // Fonte local sincronizada de anamnesisData (evita que salvar Odontograma e depois anexar Foto sobrescreva um ao outro)
+  const [localAnamnesisRaw, setLocalAnamnesisRaw] = useState<string | null>(
+    participant?.anamnesisData || null
+  );
+  React.useEffect(() => {
+    setLocalAnamnesisRaw(participant?.anamnesisData || null);
+  }, [participant?.id, participant?.anamnesisData]);
+
   // Parse dos dados clínicos armazenados em anamnesisData
   const parsedAnamnesis = useMemo(() => {
-    if (!participant?.anamnesisData) {
+    if (!localAnamnesisRaw) {
       return {
         chiefComplaint: '',
         allergies: '',
@@ -133,7 +143,7 @@ export const PatientDossierModal: React.FC<PatientDossierModalProps> = ({
     }
 
     try {
-      const data = JSON.parse(participant.anamnesisData);
+      const data = JSON.parse(localAnamnesisRaw);
       return {
         chiefComplaint: data.chiefComplaint || '',
         allergies: data.allergies || '',
@@ -166,7 +176,7 @@ export const PatientDossierModal: React.FC<PatientDossierModalProps> = ({
         clinicalPhotos: [] as ClinicalPhoto[],
       };
     }
-  }, [participant?.anamnesisData]);
+  }, [localAnamnesisRaw]);
 
   // Lista local de fotos para renderização e atualização imediata
   // Estado local do Odontograma Clínico do Participante
@@ -195,17 +205,25 @@ export const PatientDossierModal: React.FC<PatientDossierModalProps> = ({
       setIsSavingOdontogram(true);
       let currentAnamnesisJson: any = {};
       try {
-        currentAnamnesisJson = participant.anamnesisData ? JSON.parse(participant.anamnesisData) : {};
+        currentAnamnesisJson = localAnamnesisRaw ? JSON.parse(localAnamnesisRaw) : {};
       } catch {}
       currentAnamnesisJson.odontogram = odontogramStatus;
+      currentAnamnesisJson.clinicalPhotos = clinicalPhotosList;
+      const serialized = JSON.stringify(currentAnamnesisJson);
 
-      await fetch(`/api/participants/${participant.id}`, {
+      const res = await fetch(`/api/participants/${participant.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          anamnesisData: JSON.stringify(currentAnamnesisJson),
+          anamnesisData: serialized,
         }),
       });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Falha ao salvar odontograma no servidor.');
+      }
+      setLocalAnamnesisRaw(serialized);
+      onParticipantUpdated?.(participant.id, serialized);
       setOdontogramSaved(true);
       setTimeout(() => setOdontogramSaved(false), 3000);
     } catch (err: any) {
@@ -392,18 +410,25 @@ export const PatientDossierModal: React.FC<PatientDossierModalProps> = ({
       // Persistir no banco via PATCH /api/participants/[id] dentro de anamnesisData
       let currentAnamnesisJson: any = {};
       try {
-        currentAnamnesisJson = participant.anamnesisData ? JSON.parse(participant.anamnesisData) : {};
+        currentAnamnesisJson = localAnamnesisRaw ? JSON.parse(localAnamnesisRaw) : {};
       } catch {}
 
+      currentAnamnesisJson.odontogram = odontogramStatus;
       currentAnamnesisJson.clinicalPhotos = updatedPhotos;
+      const serialized = JSON.stringify(currentAnamnesisJson);
 
-      await fetch(`/api/participants/${participant.id}`, {
+      const res = await fetch(`/api/participants/${participant.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          anamnesisData: JSON.stringify(currentAnamnesisJson),
+          anamnesisData: serialized,
         }),
       });
+      if (!res.ok) {
+        throw new Error('Falha ao persistir fotografia no prontuário.');
+      }
+      setLocalAnamnesisRaw(serialized);
+      onParticipantUpdated?.(participant.id, serialized);
 
       setShowUploadPhotoModal(false);
       setNewPhotoFile(null);
@@ -424,17 +449,23 @@ export const PatientDossierModal: React.FC<PatientDossierModalProps> = ({
     try {
       let currentAnamnesisJson: any = {};
       try {
-        currentAnamnesisJson = participant.anamnesisData ? JSON.parse(participant.anamnesisData) : {};
+        currentAnamnesisJson = localAnamnesisRaw ? JSON.parse(localAnamnesisRaw) : {};
       } catch {}
+      currentAnamnesisJson.odontogram = odontogramStatus;
       currentAnamnesisJson.clinicalPhotos = updated;
+      const serialized = JSON.stringify(currentAnamnesisJson);
 
-      await fetch(`/api/participants/${participant.id}`, {
+      const res = await fetch(`/api/participants/${participant.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          anamnesisData: JSON.stringify(currentAnamnesisJson),
+          anamnesisData: serialized,
         }),
       });
+      if (res.ok) {
+        setLocalAnamnesisRaw(serialized);
+        onParticipantUpdated?.(participant.id, serialized);
+      }
     } catch (err) {
       console.error('Erro ao excluir foto:', err);
     }
@@ -1378,24 +1409,29 @@ export const PatientDossierModal: React.FC<PatientDossierModalProps> = ({
                                     <p className="text-[11px] font-mono text-emerald-950 mt-0.5">
                                       Dir: {colorData.easyshade.rightL ?? '—'} / {colorData.easyshade.rightA ?? '—'} / {colorData.easyshade.rightB ?? '—'}
                                     </p>
+                                    {(colorData.easyshade.leftL !== null || colorData.easyshade.leftA !== null || colorData.easyshade.leftB !== null) && (
+                                      <p className="text-[11px] font-mono text-emerald-950 mt-0.5">
+                                        Esq: {colorData.easyshade.leftL ?? '—'} / {colorData.easyshade.leftA ?? '—'} / {colorData.easyshade.leftB ?? '—'}
+                                      </p>
+                                    )}
                                   </div>
                                 )}
                               </div>
                             )}
 
-                            {/* Notas Clínicas e Operador */}
+                            {/* Notas Clínicas e Operador (Ocultos para Avaliador Cego conforme protocolo GCP) */}
                             <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
                               <span>
                                 Realizado em: <strong>{existingSession.sessionDate ? new Date(existingSession.sessionDate).toLocaleDateString('pt-BR') : 'Data não informada'}</strong>
                               </span>
-                              {existingSession.operatorName && (
+                              {!isBlindedUser && existingSession.operatorName && (
                                 <span className="bg-slate-100 px-2 py-0.5 rounded font-medium">
                                   Operador: {existingSession.operatorName}
                                 </span>
                               )}
                             </div>
 
-                            {cleanNotes && (
+                            {!isBlindedUser && cleanNotes && (
                               <p className="text-[11px] text-slate-600 bg-slate-50 p-2.5 rounded-xl border border-slate-100 italic">
                                 &ldquo;{cleanNotes}&rdquo;
                               </p>
@@ -1563,21 +1599,35 @@ export const PatientDossierModal: React.FC<PatientDossierModalProps> = ({
                         </div>
 
                         {/* Acordeão de Respostas Submetidas */}
-                        {isSubmitted && isExpanded && answerEntries.length > 0 && (
-                          <div className="pt-3 border-t border-slate-200 mt-2 space-y-2">
-                            <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
-                              Respostas registradas pelo participante:
-                            </span>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 bg-slate-50 p-3 rounded-xl border border-slate-200">
-                              {answerEntries.map(([k, v]) => (
-                                <div key={k} className="p-2 bg-white rounded-lg border border-slate-200 text-xs">
-                                  <span className="text-slate-400 block text-[10px] font-bold uppercase">{k}:</span>
-                                  <strong className="text-slate-900 block mt-0.5">{String(v)}</strong>
-                                </div>
-                              ))}
+                        {!isBlindedUser && isSubmitted && isExpanded && answerEntries.length > 0 && (() => {
+                          let formQuestionsMap: Record<string, string> = {};
+                          try {
+                            const qs = JSON.parse(form.questionsJson || '[]');
+                            if (Array.isArray(qs)) {
+                              qs.forEach((q: any) => {
+                                if (q?.id) formQuestionsMap[String(q.id)] = q.title || q.label || String(q.id);
+                              });
+                            }
+                          } catch {}
+                          const visibleEntries = answerEntries.filter(([k]) => k !== '__meta' && !k.endsWith('_gate'));
+                          return (
+                            <div className="pt-3 border-t border-slate-200 mt-2 space-y-2">
+                              <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
+                                Respostas registradas pelo participante:
+                              </span>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                                {visibleEntries.map(([k, v]) => (
+                                  <div key={k} className="p-2 bg-white rounded-lg border border-slate-200 text-xs">
+                                    <span className="text-slate-500 block text-[11px] font-semibold leading-snug">
+                                      {formQuestionsMap[k] || k}
+                                    </span>
+                                    <strong className="text-slate-900 block mt-1">{String(v)}</strong>
+                                  </div>
+                                ))}
+                              </div>
                             </div>
-                          </div>
-                        )}
+                          );
+                        })()}
                       </div>
                     );
                   })}

@@ -1,7 +1,34 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { getCurrentUser } from '@/lib/auth';
-import { encodeDetailedDiaryReport, parseUnlockMeta } from '@/lib/unlockProtocol';
+import { encodeDetailedDiaryReport, encodeUnlockMeta, parseUnlockMeta } from '@/lib/unlockProtocol';
+
+function isPainOrSymptomFormRecord(title?: string | null, description?: string | null): boolean {
+  const t = (title || '').toLowerCase();
+  const d = (description || '').toLowerCase();
+  if (
+    t.includes('oes') ||
+    t.includes('eeo') ||
+    t.includes('estética') ||
+    t.includes('estetica') ||
+    t.includes('satisfa') ||
+    t.includes('ohip') ||
+    t.includes('hábito') ||
+    t.includes('habito')
+  ) {
+    return false;
+  }
+  return (
+    t.includes('eva') ||
+    t.includes('sensibil') ||
+    t.includes('dor') ||
+    t.includes('pós-op') ||
+    t.includes('pos-op') ||
+    t.includes('sintoma') ||
+    d.includes('diário de sensibilidade') ||
+    d.includes('sensibilidade dentinária')
+  );
+}
 
 export async function GET(req: Request) {
   try {
@@ -118,20 +145,22 @@ export async function GET(req: Request) {
 
 export async function POST(req: Request) {
   try {
-    const { formId, participantId, answers, signatureData, isLate } = await req.json();
+    const {
+      formId,
+      participantId,
+      answers,
+      signatureData,
+      isLate,
+      sessionNumber: reqSessionNumber,
+      timePoint: reqTimePoint,
+      occurrenceLabel,
+    } = await req.json();
 
-    // Se formId não for informado, associa ao formulário mais recente
-    let targetFormId = formId;
-    if (!targetFormId) {
-      const latestForm = await prisma.form.findFirst({
-        orderBy: { createdAt: 'desc' },
-      });
-      targetFormId = latestForm?.id;
-    }
-
+    // Exige formId explícito (evita gravar no formulário errado de outro projeto)
+    const targetFormId = formId;
     if (!targetFormId) {
       return NextResponse.json(
-        { error: 'Nenhum formulário ativo encontrado.' },
+        { error: 'O identificador do formulário (formId) é obrigatório.' },
         { status: 400 }
       );
     }
@@ -186,61 +215,145 @@ export async function POST(req: Request) {
       }
     }
 
-    // Se o participante já respondeu a este formulário, atualiza (se liberado); senão cria
+    // Criação/validação longitudinal: preserva histórico (0h, 1h, 24h, 48h e Inicial/Final) sem sobrescrever respostas anteriores
     let response;
+    const formMetaRecord = !String(targetFormId).startsWith('anamnesis_')
+      ? await prisma.form.findUnique({
+          where: { id: targetFormId },
+          select: { id: true, projectId: true, title: true, description: true, questionsJson: true },
+        })
+      : null;
+    const isPainDiaryForm = isPainOrSymptomFormRecord(
+      formMetaRecord?.title,
+      formMetaRecord?.description
+    );
+
+    const enrichedAnswers = {
+      ...(answers || {}),
+      ...(reqSessionNumber || reqTimePoint || occurrenceLabel
+        ? {
+            __meta: {
+              sessionNumber: reqSessionNumber || null,
+              timePoint: reqTimePoint || null,
+              occurrenceLabel: occurrenceLabel || null,
+            },
+          }
+        : {}),
+    };
+
     if (participantId && targetFormId) {
-      const existing = await prisma.formResponse.findFirst({
+      const existingResponses = await prisma.formResponse.findMany({
         where: { participantId, formId: targetFormId },
+        orderBy: { submittedAt: 'asc' },
       });
 
-      if (existing) {
-        // Regra de Integridade Ética (GCP/ICH): Respostas anteriores são bloqueadas após envio.
-        // Apenas o pesquisador pode autorizar alterações liberando a edição explicitamente.
-        const partWithSessions = await prisma.participant.findUnique({
-          where: { id: participantId },
-          include: { sessions: true },
-        });
-        const allUnlockedForms = (partWithSessions?.sessions || []).flatMap(
-          (s) => parseUnlockMeta(s.notes).unlockedForms
-        );
-        const isUnlocked = allUnlockedForms.includes(targetFormId);
+      const partWithSessions = await prisma.participant.findUnique({
+        where: { id: participantId },
+        include: {
+          sessions: { orderBy: { sessionNumber: 'asc' } },
+          project: { select: { anamnesisTemplate: true } },
+        },
+      });
 
-        if (!isUnlocked) {
-          return NextResponse.json(
-            {
-              error:
-                'Este questionário já foi enviado anteriormente e está bloqueado para edições. Caso seja necessário alterá-lo, o pesquisador responsável precisa liberar a edição no painel.',
-            },
-            { status: 403 }
-          );
+      const allSessions = partWithSessions?.sessions || [];
+      const latestSess = allSessions[allSessions.length - 1] || null;
+      const allUnlockedForms = allSessions.flatMap((s) => parseUnlockMeta(s.notes).unlockedForms);
+      const allUnlockedMoments = allSessions.flatMap((s) => parseUnlockMeta(s.notes).unlockedMoments);
+      const isFormUnlocked = allUnlockedForms.includes(targetFormId);
+
+      // Verificar se o envio longitudinal é permitido mesmo quando já há resposta prévia
+      let allowNewLongitudinalEntry = existingResponses.length === 0 || isFormUnlocked;
+
+      if (!allowNewLongitudinalEntry && isPainDiaryForm && latestSess) {
+        const sessMeta = parseUnlockMeta(latestSess.notes);
+        if (reqTimePoint && sessMeta.unlockedMoments.includes(reqTimePoint)) {
+          allowNewLongitudinalEntry = true;
+        } else if (sessMeta.releaseMode !== 'MANUAL') {
+          const hasPendingMoment =
+            latestSess.painScore0h === null ||
+            latestSess.painScore1h === null ||
+            latestSess.painScore24h === null ||
+            latestSess.painScore48h === null;
+          if (hasPendingMoment) allowNewLongitudinalEntry = true;
         }
+      }
 
-        response = await prisma.formResponse.update({
-          where: { id: existing.id },
-          data: {
-            answersJson: JSON.stringify(answers || {}),
-            signatureData: signatureData || null,
-            isLate: Boolean(isLate),
-            submittedAt: new Date(),
+      if (!allowNewLongitudinalEntry && !isPainDiaryForm) {
+        const combinedText = `${formMetaRecord?.title || ''} ${formMetaRecord?.description || ''}`.toLowerCase();
+        const isLongitudinalInstrument =
+          combinedText.includes('oes') ||
+          combinedText.includes('eeo') ||
+          combinedText.includes('estética') ||
+          combinedText.includes('estetica') ||
+          combinedText.includes('ohip') ||
+          combinedText.includes('hábito') ||
+          combinedText.includes('habito') ||
+          combinedText.includes('a cada') ||
+          combinedText.includes('semanal') ||
+          combinedText.includes('diário') ||
+          combinedText.includes('diario') ||
+          combinedText.includes('inicial e');
+        if (isLongitudinalInstrument && allSessions.length > existingResponses.length) {
+          allowNewLongitudinalEntry = true;
+        }
+      }
+
+      // Pesquisador autenticado na cadeira clínica sempre pode registrar nova medição longitudinal da sessão
+      const currentResearcher = await getCurrentUser();
+      if (currentResearcher) {
+        allowNewLongitudinalEntry = true;
+      }
+
+      if (!allowNewLongitudinalEntry) {
+        return NextResponse.json(
+          {
+            error:
+              'Este questionário já foi enviado anteriormente e está bloqueado para edições. Caso seja necessário responder novamente, solicite a liberação ao pesquisador responsável.',
           },
-        });
-      } else {
-        response = await prisma.formResponse.create({
-          data: {
-            formId: targetFormId,
-            participantId,
-            answersJson: JSON.stringify(answers || {}),
-            signatureData: signatureData || null,
-            isLate: Boolean(isLate),
-          },
-        });
+          { status: 403 }
+        );
+      }
+
+      // Sempre cria um NOVO registro FormResponse para preservar toda a série histórica longitudinal (0h/1h/24h/48h e Inicial/Final)
+      response = await prisma.formResponse.create({
+        data: {
+          formId: targetFormId,
+          participantId,
+          answersJson: JSON.stringify(enrichedAnswers),
+          signatureData: signatureData || null,
+          isLate: Boolean(isLate),
+        },
+      });
+
+      // Re-travar automaticamente o formId ou momento desbloqueado após o envio (conformidade GCP)
+      if (isFormUnlocked || (reqTimePoint && allUnlockedMoments.includes(reqTimePoint))) {
+        for (const sess of allSessions) {
+          const meta = parseUnlockMeta(sess.notes);
+          const nextForms = meta.unlockedForms.filter((f) => f !== targetFormId);
+          const nextMoments = reqTimePoint
+            ? meta.unlockedMoments.filter((m) => m !== reqTimePoint)
+            : meta.unlockedMoments;
+          if (
+            nextForms.length !== meta.unlockedForms.length ||
+            nextMoments.length !== meta.unlockedMoments.length
+          ) {
+            const updatedNotes = encodeUnlockMeta(sess.notes, {
+              unlockedForms: nextForms,
+              unlockedMoments: nextMoments,
+            });
+            await prisma.clinicalSession.update({
+              where: { id: sess.id },
+              data: { notes: updatedNotes },
+            });
+          }
+        }
       }
     } else {
       response = await prisma.formResponse.create({
         data: {
           formId: targetFormId,
           participantId: participantId || null,
-          answersJson: JSON.stringify(answers || {}),
+          answersJson: JSON.stringify(enrichedAnswers),
           signatureData: signatureData || null,
           isLate: Boolean(isLate),
         },
@@ -248,17 +361,16 @@ export async function POST(req: Request) {
     }
 
     // Analisar respostas para Farmacovigilância em Tempo Real (Alerta Vermelho)
+    // IMPORTANTE: Executado EXCLUSIVAMENTE em formulários de dor/sensibilidade/sintomas (evita falso alerta ao dar nota 10 em OES/Satisfação)
     let isRedAlert = false;
     let maxVasScore: number | null = null;
     let severeSymptomDesc = '';
-    if (participantId && answers && typeof answers === 'object') {
-      const formRecord = await prisma.form.findUnique({
-        where: { id: targetFormId },
-        select: { projectId: true, title: true },
-      });
+    if (participantId && answers && typeof answers === 'object' && isPainDiaryForm && formMetaRecord) {
+      const formRecord = formMetaRecord;
 
       if (formRecord) {
-        for (const val of Object.values(answers)) {
+        for (const [k, val] of Object.entries(answers)) {
+          if (k === '__meta') continue;
           const num =
             typeof val === 'number'
               ? val
@@ -354,14 +466,17 @@ export async function POST(req: Request) {
       }
     }
 
-    // Se o formulário enviado contém escalas de dor (EVA) ou se é um diário de sensibilidade,
-    // sincroniza automaticamente com a sessão clínica mais recente do participante
-    if (participantId && answers && typeof answers === 'object') {
+    // Sincroniza automaticamente com a sessão clínica APENAS quando o formulário enviado for um diário de dor/sensibilidade (EVA)
+    if (participantId && answers && typeof answers === 'object' && isPainDiaryForm) {
       try {
-        const latestSession = await prisma.clinicalSession.findFirst({
-          where: { participantId },
-          orderBy: { sessionNumber: 'desc' },
-        });
+        const latestSession = reqSessionNumber
+          ? await prisma.clinicalSession.findFirst({
+              where: { participantId, sessionNumber: Number(reqSessionNumber) },
+            })
+          : await prisma.clinicalSession.findFirst({
+              where: { participantId },
+              orderBy: { sessionNumber: 'desc' },
+            });
 
         if (latestSession) {
           let vasScore: number | null = null;
@@ -369,17 +484,10 @@ export async function POST(req: Request) {
           let analgesicDet: string | null = null;
           let painTypeVal: string | null = null;
 
-          // Se targetFormId existir, busca a definição das perguntas para extração precisa por tipo e título
           let formQuestions: any[] = [];
-          if (targetFormId) {
+          if (formMetaRecord?.questionsJson) {
             try {
-              const formDef = await prisma.form.findUnique({
-                where: { id: targetFormId },
-                select: { questionsJson: true },
-              });
-              if (formDef?.questionsJson) {
-                formQuestions = JSON.parse(formDef.questionsJson);
-              }
+              formQuestions = JSON.parse(formMetaRecord.questionsJson);
             } catch {}
           }
 
@@ -392,12 +500,15 @@ export async function POST(req: Request) {
                   const num = Number(val);
                   if (!isNaN(num)) vasScore = num;
                 }
-                if (q.type === 'boolean' || lowerTitle.includes('analgés') || lowerTitle.includes('medic')) {
+                if (
+                  (q.type === 'boolean' || q.type === 'choice' || q.type === 'text') &&
+                  (lowerTitle.includes('analgés') || lowerTitle.includes('analges') || lowerTitle.includes('medic') || lowerTitle.includes('reméd') || lowerTitle.includes('remed'))
+                ) {
                   if (val === 'sim' || val === true || val === 'Sim') analgesicUsed = 'Sim';
                   else if (val === 'nao' || val === false || val === 'Não') analgesicUsed = 'Não';
                   else if (typeof val === 'string') analgesicDet = val;
                 }
-                if (q.type === 'choice' || lowerTitle.includes('sensação') || lowerTitle.includes('tipo')) {
+                if (q.type === 'choice' && (lowerTitle.includes('sensação') || lowerTitle.includes('tipo'))) {
                   const opt = q.options?.find((o: any) => String(o.value) === String(val));
                   painTypeVal = opt ? opt.label : String(val);
                 }
@@ -405,9 +516,10 @@ export async function POST(req: Request) {
             }
           }
 
-          // Fallback heurístico caso a definição das perguntas não esteja disponível ou vasScore ainda seja nulo
+          // Fallback heurístico estrito (apenas chaves explicitamente de dor/sensibilidade)
           if (vasScore === null) {
             for (const [key, val] of Object.entries(answers)) {
+              if (key === '__meta') continue;
               const k = key.toLowerCase();
               const num =
                 typeof val === 'number'
@@ -415,7 +527,7 @@ export async function POST(req: Request) {
                   : typeof val === 'string' && !isNaN(Number(val)) && val.trim() !== ''
                   ? Number(val)
                   : null;
-              if (num !== null && (k.includes('vas') || k.includes('sens') || k.includes('dor') || (num >= 0 && num <= 10 && vasScore === null))) {
+              if (num !== null && !k.includes('gate') && (k.includes('vas') || k.includes('sens') || k.includes('dor'))) {
                 vasScore = num;
               }
               if (!analgesicUsed && (k.includes('analgesic') || k.includes('remedio') || k.includes('medic'))) {
@@ -430,26 +542,33 @@ export async function POST(req: Request) {
           }
 
           if (vasScore !== null) {
-            const sessDate = new Date(latestSession.sessionDate);
+            const rawDate = new Date(latestSession.sessionDate);
+            const refDate =
+              rawDate.getUTCHours() === 0 && rawDate.getUTCMinutes() === 0 && latestSession.createdAt
+                ? new Date(latestSession.createdAt)
+                : rawDate;
             const now = new Date();
-            const elapsedHours = (now.getTime() - sessDate.getTime()) / (1000 * 60 * 60);
+            const elapsedHours = (now.getTime() - refDate.getTime()) / (1000 * 60 * 60);
 
             const sessionUpdate: Record<string, any> = {};
             let determinedTimePoint: '0h' | '1h' | '24h' | '48h' = '0h';
 
-            if (elapsedHours >= 36) {
+            if (reqTimePoint === '0h' || reqTimePoint === '1h' || reqTimePoint === '24h' || reqTimePoint === '48h') {
+              determinedTimePoint = reqTimePoint;
+            } else if (elapsedHours >= 36) {
               determinedTimePoint = '48h';
-              sessionUpdate.painScore48h = vasScore;
             } else if (elapsedHours >= 12) {
               determinedTimePoint = '24h';
-              sessionUpdate.painScore24h = vasScore;
             } else if (elapsedHours >= 0.5) {
               determinedTimePoint = '1h';
-              sessionUpdate.painScore1h = vasScore;
             } else {
               determinedTimePoint = '0h';
-              sessionUpdate.painScore0h = vasScore;
             }
+
+            if (determinedTimePoint === '48h') sessionUpdate.painScore48h = vasScore;
+            else if (determinedTimePoint === '24h') sessionUpdate.painScore24h = vasScore;
+            else if (determinedTimePoint === '1h') sessionUpdate.painScore1h = vasScore;
+            else sessionUpdate.painScore0h = vasScore;
 
             const currentNotes = encodeDetailedDiaryReport(latestSession.notes, {
               timePoint: determinedTimePoint,

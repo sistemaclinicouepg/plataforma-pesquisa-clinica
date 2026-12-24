@@ -79,7 +79,11 @@ export async function PUT(
       }
     }
 
-    let finalTemplate = anamnesisTemplate || existingParsed;
+    // Merge seguro preservando chaves de topo como targetSampleSize, plannedParticipants, enableAnamnesis e ethicsApproval
+    let finalTemplate = {
+      ...existingParsed,
+      ...(anamnesisTemplate && typeof anamnesisTemplate === 'object' ? anamnesisTemplate : {}),
+    };
 
     if (studyProtocol) {
       finalTemplate = {

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { checkProjectPermission, getCurrentUser } from '@/lib/auth';
 
 export async function GET(req: Request) {
   try {
@@ -50,6 +51,14 @@ export async function GET(req: Request) {
 
 export async function POST(req: Request) {
   try {
+    const currentUser = await getCurrentUser();
+    if (!currentUser) {
+      return NextResponse.json(
+        { error: 'Não autorizado. Autenticação de pesquisador necessária.' },
+        { status: 401 }
+      );
+    }
+
     const body = await req.json();
     const { projectId, title, description, questions, expirationHours, allowLate } = body;
 
@@ -60,22 +69,16 @@ export async function POST(req: Request) {
       );
     }
 
-    // Se não tiver projectId selecionado, associa ao primeiro projeto ativo
-    let targetProjectId = projectId;
-    if (!targetProjectId) {
-      const firstProject = await prisma.project.findFirst();
-      targetProjectId = firstProject?.id;
-    }
-
-    if (!targetProjectId) {
-      return NextResponse.json(
-        { error: 'Nenhum projeto encontrado para vincular este formulário.' },
-        { status: 400 }
-      );
-    }
-
-    // Se id foi fornecido, atualiza o formulário existente
+    // Se id foi fornecido, verifica permissão no projeto do formulário existente
     if (body.id) {
+      const existingForm = await prisma.form.findUnique({ where: { id: body.id } });
+      if (!existingForm) {
+        return NextResponse.json({ error: 'Formulário não encontrado.' }, { status: 404 });
+      }
+      const auth = await checkProjectPermission(existingForm.projectId, true);
+      if (!auth.authorized) {
+        return NextResponse.json({ error: auth.error }, { status: auth.status });
+      }
       const updated = await prisma.form.update({
         where: { id: body.id },
         data: {
@@ -88,6 +91,19 @@ export async function POST(req: Request) {
       });
       return NextResponse.json({ success: true, form: updated });
     }
+
+    if (!projectId) {
+      return NextResponse.json(
+        { error: 'O identificador do projeto (projectId) é obrigatório.' },
+        { status: 400 }
+      );
+    }
+
+    const auth = await checkProjectPermission(projectId, true);
+    if (!auth.authorized) {
+      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    }
+    const targetProjectId = projectId;
 
     // Se já existe um formulário idêntico sem respostas neste projeto, atualiza-o (evita duplicidade ao salvar)
     const existingUnanswered = await prisma.form.findFirst({
@@ -151,13 +167,32 @@ export async function DELETE(req: Request) {
       return NextResponse.json({ error: 'Formulário não encontrado.' }, { status: 404 });
     }
 
+    const auth = await checkProjectPermission(form.projectId, true);
+    if (!auth.authorized) {
+      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    }
+
     // Exclui respostas associadas se houver
-    await prisma.formResponse.deleteMany({
+    const deletedResponses = await prisma.formResponse.deleteMany({
       where: { formId: id },
     });
 
     await prisma.form.delete({
       where: { id },
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        projectId: form.projectId,
+        entityType: 'Form',
+        entityId: id,
+        action: 'DELETE',
+        changedBy: auth.user.name || auth.user.email,
+        userEmail: auth.user.email,
+        oldValue: form.title,
+        newValue: null,
+        reason: `Exclusão do questionário "${form.title}" (${deletedResponses.count} resposta(s) removida(s)).`,
+      },
     });
 
     return NextResponse.json({ success: true, message: 'Formulário excluído com sucesso.' });

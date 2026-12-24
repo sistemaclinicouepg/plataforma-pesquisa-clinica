@@ -1,8 +1,16 @@
 import { NextResponse } from 'next/server';
 import { uploadToR2, getR2SignedUrl, deleteFromR2, isR2Configured } from '@/lib/storage';
+import { getCurrentUser } from '@/lib/auth';
+
+const MAX_INLINE_BASE64_BYTES = 10 * 1024 * 1024; // 10 MB limite seguro para fallback inline
 
 export async function POST(req: Request) {
   try {
+    const user = await getCurrentUser();
+    if (!user) {
+      return NextResponse.json({ error: 'Não autorizado.' }, { status: 401 });
+    }
+
     const formData = await req.formData();
     const file = formData.get('file') as File | null;
     const folder = (formData.get('folder') as string) || 'uploads';
@@ -37,7 +45,13 @@ export async function POST(req: Request) {
       }
     }
 
-    // 2. Fallback resiliente garantido: Converte em Base64 Data URL (0 falhas, 100% autônomo)
+    // 2. Fallback resiliente garantido (com proteção contra estouro de banco)
+    if (file.size > MAX_INLINE_BASE64_BYTES) {
+      return NextResponse.json(
+        { error: 'Arquivo excede o limite de 10 MB para armazenamento direto sem bucket R2 ativo.' },
+        { status: 413 }
+      );
+    }
     const base64Data = buffer.toString('base64');
     const dataUrl = `data:${mimeType};base64,${base64Data}`;
 
@@ -92,6 +106,11 @@ export async function GET(req: Request) {
 
 export async function DELETE(req: Request) {
   try {
+    const user = await getCurrentUser();
+    if (!user) {
+      return NextResponse.json({ error: 'Não autorizado.' }, { status: 401 });
+    }
+
     const { searchParams } = new URL(req.url);
     const key = searchParams.get('key');
 

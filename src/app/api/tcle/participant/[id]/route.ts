@@ -1,6 +1,14 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { OFFICIAL_UEPG_TCLE } from '@/lib/tcleDefault';
+import { getCurrentUser } from '@/lib/auth';
+
+function maskCpfForPublic(cpf?: string | null): string {
+  if (!cpf) return '';
+  const digits = cpf.replace(/\D/g, '');
+  if (digits.length !== 11) return '***.***.***-**';
+  return `***.${digits.slice(3, 6)}.${digits.slice(6, 9)}-**`;
+}
 
 export async function GET(
   req: Request,
@@ -17,9 +25,23 @@ export async function GET(
     }
 
     if (id === 'demo') {
+      const { searchParams } = new URL(req.url);
+      const demoProjectId = searchParams.get('projectId');
+      let customConsent = null;
+      let demoProjectName = 'Ensaio Clínico Odontológico UEPG';
+      if (demoProjectId) {
+        const proj = await prisma.project.findUnique({
+          where: { id: demoProjectId },
+          include: { consentForm: true },
+        });
+        if (proj) {
+          demoProjectName = proj.name;
+          customConsent = proj.consentForm;
+        }
+      }
       return NextResponse.json({
         success: true,
-        consentForm: {
+        consentForm: customConsent || {
           id: 'demo-tcle',
           title: OFFICIAL_UEPG_TCLE.title,
           responsibleResearcher: OFFICIAL_UEPG_TCLE.responsibleResearcher,
@@ -34,7 +56,7 @@ export async function GET(
           id: 'demo',
           researchCode: 'P-DEMO',
           fullName: 'Voluntário de Demonstração',
-          projectName: 'Ensaio Clínico Split-Mouth Clareamento UEPG',
+          projectName: demoProjectName,
         },
       });
     }
@@ -103,19 +125,33 @@ export async function GET(
     }
 
     const latestSignature = participant.signatures[0] || null;
+    const researcher = await getCurrentUser();
+    const isResearcher = Boolean(researcher);
+
+    const sanitizedSignature = latestSignature
+      ? {
+          ...latestSignature,
+          cpf: isResearcher ? latestSignature.cpf : maskCpfForPublic(latestSignature.cpf),
+          guardianCpf: isResearcher
+            ? latestSignature.guardianCpf
+            : latestSignature.guardianCpf
+            ? maskCpfForPublic(latestSignature.guardianCpf)
+            : null,
+        }
+      : null;
 
     return NextResponse.json({
       success: true,
       consentForm,
       isMinor,
       requiresAssent: isMinor, // Assentimento (TALE) exclusivo para menores de 18 anos
-      existingSignature: latestSignature,
+      existingSignature: sanitizedSignature,
       participant: {
         id: participant.id,
         researchCode: participant.researchCode,
         fullName: participant.patient.fullName,
-        cpf: participant.patient.cpf,
-        dateOfBirth: participant.patient.dateOfBirth,
+        cpf: isResearcher ? participant.patient.cpf : maskCpfForPublic(participant.patient.cpf),
+        dateOfBirth: isResearcher ? participant.patient.dateOfBirth : null,
         projectName: participant.project.name,
         projectId: participant.project.id,
       },

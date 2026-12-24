@@ -138,8 +138,28 @@ function extractTimepointSessions(p: ExportDatasetParticipant) {
   };
 }
 
-function extractVitaClassicalSGU(session?: NonNullable<ExportDatasetParticipant['sessions']>[number]): number | null {
+function extractVitaClassicalSGU(
+  session?: NonNullable<ExportDatasetParticipant['sessions']>[number],
+  side: 'RIGHT' | 'LEFT' | 'AUTO' = 'AUTO'
+): number | null {
   if (!session) return null;
+  const color = parseColorAssessmentData(session.notes);
+  if (side === 'LEFT') {
+    if (session.shadeLeft) {
+      const v = getVitaSGU(session.shadeLeft);
+      if (v > 0) return v;
+    }
+    const sguL = color?.vitaClassical?.sguLeft;
+    return typeof sguL === 'number' && sguL > 0 ? sguL : null;
+  }
+  if (side === 'RIGHT') {
+    if (session.shadeRight) {
+      const v = getVitaSGU(session.shadeRight);
+      if (v > 0) return v;
+    }
+    const sguR = color?.vitaClassical?.sguRight;
+    return typeof sguR === 'number' && sguR > 0 ? sguR : null;
+  }
   if (session.shadeRight) {
     const v = getVitaSGU(session.shadeRight);
     if (v > 0) return v;
@@ -148,31 +168,48 @@ function extractVitaClassicalSGU(session?: NonNullable<ExportDatasetParticipant[
     const v = getVitaSGU(session.shadeLeft);
     if (v > 0) return v;
   }
-  const color = parseColorAssessmentData(session.notes);
   const sgu = color?.vitaClassical?.sguRight ?? color?.vitaClassical?.sguLeft;
   return typeof sgu === 'number' && sgu > 0 ? sgu : null;
 }
 
-function extractVita3DSGU(session?: NonNullable<ExportDatasetParticipant['sessions']>[number]): number | null {
+function extractVita3DSGU(
+  session?: NonNullable<ExportDatasetParticipant['sessions']>[number],
+  side: 'RIGHT' | 'LEFT' | 'AUTO' = 'AUTO'
+): number | null {
   if (!session) return null;
   const color = parseColorAssessmentData(session.notes);
+  if (side === 'LEFT') {
+    const sguL = color?.vita3D?.sguLeft;
+    return typeof sguL === 'number' && sguL > 0 ? sguL : null;
+  }
+  if (side === 'RIGHT') {
+    const sguR = color?.vita3D?.sguRight;
+    return typeof sguR === 'number' && sguR > 0 ? sguR : null;
+  }
   const sgu = color?.vita3D?.sguRight ?? color?.vita3D?.sguLeft;
   return typeof sgu === 'number' && sgu > 0 ? sgu : null;
 }
 
 function extractEasyshadeLAB(
-  session?: NonNullable<ExportDatasetParticipant['sessions']>[number]
+  session?: NonNullable<ExportDatasetParticipant['sessions']>[number],
+  side: 'RIGHT' | 'LEFT' | 'AUTO' = 'AUTO'
 ): { L: number; a: number; b: number } | null {
   if (!session) return null;
   const color = parseColorAssessmentData(session.notes);
   const e = color?.easyshade;
   if (!e) return null;
-  if (e.rightL !== null && e.rightL !== undefined && e.rightA !== null && e.rightA !== undefined && e.rightB !== null && e.rightB !== undefined) {
-    return { L: Number(e.rightL), a: Number(e.rightA), b: Number(e.rightB) };
+  const hasRight =
+    e.rightL !== null && e.rightL !== undefined && e.rightA !== null && e.rightA !== undefined && e.rightB !== null && e.rightB !== undefined;
+  const hasLeft =
+    e.leftL !== null && e.leftL !== undefined && e.leftA !== null && e.leftA !== undefined && e.leftB !== null && e.leftB !== undefined;
+  if (side === 'LEFT') {
+    return hasLeft ? { L: Number(e.leftL), a: Number(e.leftA), b: Number(e.leftB) } : null;
   }
-  if (e.leftL !== null && e.leftL !== undefined && e.leftA !== null && e.leftA !== undefined && e.leftB !== null && e.leftB !== undefined) {
-    return { L: Number(e.leftL), a: Number(e.leftA), b: Number(e.leftB) };
+  if (side === 'RIGHT') {
+    return hasRight ? { L: Number(e.rightL), a: Number(e.rightA), b: Number(e.rightB) } : null;
   }
+  if (hasRight) return { L: Number(e.rightL), a: Number(e.rightA), b: Number(e.rightB) };
+  if (hasLeft) return { L: Number(e.leftL), a: Number(e.leftA), b: Number(e.leftB) };
   return null;
 }
 
@@ -293,19 +330,40 @@ export async function buildUepgExcelWorkbookBuffer(
   const includeName = Boolean(options.includeParticipantName);
   const forms = options.forms || [];
 
-  // Agrupar participantes por tratamento
-  const groupMap = new Map<string, ExportDatasetParticipant[]>();
+  // Agrupar participantes por tratamento (com expansão automática de Hemi-arcos em estudos Split-Mouth / Boca Dividida)
+  type ParticipantEntry = ExportDatasetParticipant & { __side?: 'RIGHT' | 'LEFT' | 'AUTO' };
+  const groupMap = new Map<string, ParticipantEntry[]>();
   for (const p of participants) {
-    const key = (p.group || 'Não Alocado').trim();
-    if (!groupMap.has(key)) groupMap.set(key, []);
-    groupMap.get(key)!.push(p);
+    const rawGroup = (p.group || 'Não Alocado').trim();
+    const splitMatch = rawGroup.match(/direit[oa]\s*:\s*([^|/]+)[|/]\s*esquerd[oa]\s*:\s*(.+)/i);
+    if (splitMatch) {
+      const rightTreatment = splitMatch[1].trim();
+      const leftTreatment = splitMatch[2].trim();
+      if (!groupMap.has(rightTreatment)) groupMap.set(rightTreatment, []);
+      if (!groupMap.has(leftTreatment)) groupMap.set(leftTreatment, []);
+      groupMap.get(rightTreatment)!.push({
+        ...p,
+        researchCode: `${p.researchCode}-DIR`,
+        fullName: p.fullName ? `${p.fullName} (Dir)` : null,
+        __side: 'RIGHT',
+      });
+      groupMap.get(leftTreatment)!.push({
+        ...p,
+        researchCode: `${p.researchCode}-ESQ`,
+        fullName: p.fullName ? `${p.fullName} (Esq)` : null,
+        __side: 'LEFT',
+      });
+    } else {
+      if (!groupMap.has(rawGroup)) groupMap.set(rawGroup, []);
+      groupMap.get(rawGroup)!.push({ ...p, __side: 'AUTO' });
+    }
   }
   const sortedGroups = Array.from(groupMap.entries()).sort(([a], [b]) => {
     if (a === 'Não Alocado') return 1;
     if (b === 'Não Alocado') return -1;
     return a.localeCompare(b, 'pt-BR');
   });
-  const groupsToRender: Array<[string, ExportDatasetParticipant[]]> =
+  const groupsToRender: Array<[string, ParticipantEntry[]]> =
     sortedGroups.length > 0 ? sortedGroups : [['Grupo A', []]];
 
   // ==========================================================================
@@ -416,17 +474,18 @@ export async function buildUepgExcelWorkbookBuffer(
     const v3Cols: Array<Array<number | null>> = [[], [], [], []];
 
     groupParticipants.forEach((p, idx) => {
+      const side = p.__side || 'AUTO';
       const tp = extractTimepointSessions(p);
-      const c0 = extractVitaClassicalSGU(tp.inicial);
-      const c1 = extractVitaClassicalSGU(tp.sessao1);
-      const c2 = extractVitaClassicalSGU(tp.sessao2);
-      const c3 = extractVitaClassicalSGU(tp.mes1);
+      const c0 = extractVitaClassicalSGU(tp.inicial, side);
+      const c1 = extractVitaClassicalSGU(tp.sessao1, side);
+      const c2 = extractVitaClassicalSGU(tp.sessao2, side);
+      const c3 = extractVitaClassicalSGU(tp.mes1, side);
       vcCols[0].push(c0); vcCols[1].push(c1); vcCols[2].push(c2); vcCols[3].push(c3);
 
-      const v0 = extractVita3DSGU(tp.inicial);
-      const v1 = extractVita3DSGU(tp.sessao1);
-      const v2 = extractVita3DSGU(tp.sessao2);
-      const v3 = extractVita3DSGU(tp.mes1);
+      const v0 = extractVita3DSGU(tp.inicial, side);
+      const v1 = extractVita3DSGU(tp.sessao1, side);
+      const v2 = extractVita3DSGU(tp.sessao2, side);
+      const v3 = extractVita3DSGU(tp.mes1, side);
       v3Cols[0].push(v0); v3Cols[1].push(v1); v3Cols[2].push(v2); v3Cols[3].push(v3);
 
       const r = wsSgu.getRow(sguRow);
@@ -624,11 +683,12 @@ export async function buildUepgExcelWorkbookBuffer(
 
     const dataStart = widRow;
     groupParticipants.forEach((p, idx) => {
+      const side = p.__side || 'AUTO';
       const tp = extractTimepointSessions(p);
-      const lab0 = extractEasyshadeLAB(tp.inicial);
-      const lab1 = extractEasyshadeLAB(tp.sessao1);
-      const lab2 = extractEasyshadeLAB(tp.sessao2);
-      const lab3 = extractEasyshadeLAB(tp.mes1);
+      const lab0 = extractEasyshadeLAB(tp.inicial, side);
+      const lab1 = extractEasyshadeLAB(tp.sessao1, side);
+      const lab2 = extractEasyshadeLAB(tp.sessao2, side);
+      const lab3 = extractEasyshadeLAB(tp.mes1, side);
 
       const r = wsWid.getRow(widRow);
       r.getCell(1).value = getParticipantLabel(p, includeName);
@@ -726,17 +786,17 @@ export async function buildUepgExcelWorkbookBuffer(
     mode: 'SD' | 'IG'
   ) => {
     const ws = wb.addWorksheet(sheetName);
-    // Renderizar em pares lado a lado (Grupo 0 à esquerda cols 1..11, Grupo 1 à direita cols 13..23)
+    // Renderizar em pares lado a lado (Grupo 0 à esquerda cols 1..13, Grupo 1 à direita cols 15..27)
     let baseRow = 1;
 
     for (let pairIdx = 0; pairIdx < groupsToRender.length; pairIdx += 2) {
       const leftPair = groupsToRender[pairIdx];
       const rightPair = groupsToRender[pairIdx + 1];
-      const pairList: Array<{ startCol: number; group: [string, ExportDatasetParticipant[]]; gIdx: number }> = [
+      const pairList: Array<{ startCol: number; group: [string, ParticipantEntry[]]; gIdx: number }> = [
         { startCol: 1, group: leftPair, gIdx: pairIdx },
       ];
       if (rightPair) {
-        pairList.push({ startCol: 13, group: rightPair, gIdx: pairIdx + 1 });
+        pairList.push({ startCol: 15, group: rightPair, gIdx: pairIdx + 1 });
       }
 
       const maxParticipants = Math.max(
@@ -749,41 +809,41 @@ export async function buildUepgExcelWorkbookBuffer(
         const [gName, gList] = item.group;
         const shortCode = getShortGroupCode(gName, item.gIdx);
 
-        // Linha 1: Nome do grupo
+        // Linha 1: Nome do grupo (13 colunas: sc .. sc+12)
         const r1 = ws.getRow(baseRow);
         r1.height = 24;
-        ws.mergeCells(baseRow, sc, baseRow, sc + 10);
+        ws.mergeCells(baseRow, sc, baseRow, sc + 12);
         r1.getCell(sc).value = gName;
         styleBanner(r1.getCell(sc), item.gIdx % 2 === 0 ? HEADER_FILL_NAVY : HEADER_FILL_TEAL);
 
-        // Linha 2: 1ª Sessão / 2ª Sessão
+        // Linha 2: 1ª Sessão (4 cols: 0h, 1h, 24h, 48h) / 2ª Sessão (4 cols) / Desfecho (2 cols)
         const r2 = ws.getRow(baseRow + 1);
         r2.height = 20;
         ws.mergeCells(baseRow + 1, sc, baseRow + 1, sc + 2);
-        ws.mergeCells(baseRow + 1, sc + 3, baseRow + 1, sc + 5);
-        ws.mergeCells(baseRow + 1, sc + 6, baseRow + 1, sc + 8);
-        ws.mergeCells(baseRow + 1, sc + 9, baseRow + 1, sc + 10);
+        ws.mergeCells(baseRow + 1, sc + 3, baseRow + 1, sc + 6);
+        ws.mergeCells(baseRow + 1, sc + 7, baseRow + 1, sc + 10);
+        ws.mergeCells(baseRow + 1, sc + 11, baseRow + 1, sc + 12);
         r2.getCell(sc).value = 'Identificação';
         r2.getCell(sc + 3).value = '1ª Sessão';
-        r2.getCell(sc + 6).value = '2ª Sessão';
-        r2.getCell(sc + 9).value = 'Desfecho';
+        r2.getCell(sc + 7).value = '2ª Sessão';
+        r2.getCell(sc + 11).value = 'Desfecho';
         styleBanner(r2.getCell(sc), HEADER_FILL_BLUE);
         styleBanner(r2.getCell(sc + 3), HEADER_FILL_BLUE);
-        styleBanner(r2.getCell(sc + 6), HEADER_FILL_BLUE);
-        styleBanner(r2.getCell(sc + 9), HEADER_FILL_NAVY);
+        styleBanner(r2.getCell(sc + 7), HEADER_FILL_BLUE);
+        styleBanner(r2.getCell(sc + 11), HEADER_FILL_NAVY);
 
         // Linha 3: Cabeçalhos
         const r3 = ws.getRow(baseRow + 2);
         const headers = [
           'Pacientes', 'Número', 'Tratamento',
-          'Imediato', '24h', '48h',
-          'Imediato', '24h', '48h',
+          'Imediato', '1h', '24h', '48h',
+          'Imediato', '1h', '24h', '48h',
           'MAIOR ESCORE', 'Risco',
         ];
         headers.forEach((h, i) => {
           r3.getCell(sc + i).value = h;
         });
-        styleSubHeader(r3, sc, sc + 10);
+        styleSubHeader(r3, sc, sc + 12);
 
         const dataStart = baseRow + 3;
         gList.forEach((p, idx) => {
@@ -797,34 +857,38 @@ export async function buildUepgExcelWorkbookBuffer(
 
           if (mode === 'SD') {
             r.getCell(sc + 3).value = s1Raw?.painScore0h ?? null;
-            r.getCell(sc + 4).value = s1Raw?.painScore24h ?? null;
-            r.getCell(sc + 5).value = s1Raw?.painScore48h ?? null;
-            r.getCell(sc + 6).value = s2Raw?.painScore0h ?? null;
-            r.getCell(sc + 7).value = s2Raw?.painScore24h ?? null;
-            r.getCell(sc + 8).value = s2Raw?.painScore48h ?? null;
+            r.getCell(sc + 4).value = s1Raw?.painScore1h ?? null;
+            r.getCell(sc + 5).value = s1Raw?.painScore24h ?? null;
+            r.getCell(sc + 6).value = s1Raw?.painScore48h ?? null;
+            r.getCell(sc + 7).value = s2Raw?.painScore0h ?? null;
+            r.getCell(sc + 8).value = s2Raw?.painScore1h ?? null;
+            r.getCell(sc + 9).value = s2Raw?.painScore24h ?? null;
+            r.getCell(sc + 10).value = s2Raw?.painScore48h ?? null;
           } else {
             r.getCell(sc + 3).value = getNumericGingivalScore(s1Raw?.gingivalIrritation);
             r.getCell(sc + 4).value = null;
             r.getCell(sc + 5).value = null;
-            r.getCell(sc + 6).value = getNumericGingivalScore(s2Raw?.gingivalIrritation);
-            r.getCell(sc + 7).value = null;
+            r.getCell(sc + 6).value = null;
+            r.getCell(sc + 7).value = getNumericGingivalScore(s2Raw?.gingivalIrritation);
             r.getCell(sc + 8).value = null;
+            r.getCell(sc + 9).value = null;
+            r.getCell(sc + 10).value = null;
           }
 
           const cStart = colLetter(sc + 3);
-          const cEnd = colLetter(sc + 8);
-          const cMax = colLetter(sc + 9);
-          r.getCell(sc + 9).value = {
+          const cEnd = colLetter(sc + 10);
+          const cMax = colLetter(sc + 11);
+          r.getCell(sc + 11).value = {
             formula: `IF(COUNT(${cStart}${rowNum}:${cEnd}${rowNum})=0,"",MAX(${cStart}${rowNum}:${cEnd}${rowNum}))`,
           };
-          r.getCell(sc + 10).value = {
+          r.getCell(sc + 12).value = {
             formula: `IF(${cMax}${rowNum}="","",IF(${cMax}${rowNum}>0,1,0))`,
           };
 
-          for (let c = sc + 3; c <= sc + 9; c++) {
+          for (let c = sc + 3; c <= sc + 11; c++) {
             r.getCell(c).numFmt = '0.0';
           }
-          styleDataRow(r, sc, sc + 10, idx % 2 === 1, [sc]);
+          styleDataRow(r, sc, sc + 12, idx % 2 === 1, [sc]);
         });
 
         const dataEnd = dataStart + gList.length - 1;
@@ -833,35 +897,35 @@ export async function buildUepgExcelWorkbookBuffer(
         // Média
         const rMean = ws.getRow(summaryRowStart);
         rMean.getCell(sc).value = 'Média';
-        for (let c = sc + 3; c <= sc + 9; c++) {
+        for (let c = sc + 3; c <= sc + 11; c++) {
           rMean.getCell(c).value = meanFormula(colLetter(c), dataStart, dataEnd);
           rMean.getCell(c).numFmt = '0.00';
         }
-        const riskCol = colLetter(sc + 10);
-        rMean.getCell(sc + 10).value =
+        const riskCol = colLetter(sc + 12);
+        rMean.getCell(sc + 12).value =
           dataEnd >= dataStart
             ? { formula: `IF(COUNT(${riskCol}${dataStart}:${riskCol}${dataEnd})=0,"",SUM(${riskCol}${dataStart}:${riskCol}${dataEnd})/COUNT(${riskCol}${dataStart}:${riskCol}${dataEnd}))` }
             : '';
-        rMean.getCell(sc + 10).numFmt = '0.0%';
-        styleSummaryRow(rMean, sc, sc + 10, true);
+        rMean.getCell(sc + 12).numFmt = '0.0%';
+        styleSummaryRow(rMean, sc, sc + 12, true);
 
         // DP
         const rSd = ws.getRow(summaryRowStart + 1);
         rSd.getCell(sc).value = 'DP';
-        for (let c = sc + 3; c <= sc + 9; c++) {
+        for (let c = sc + 3; c <= sc + 11; c++) {
           rSd.getCell(c).value = sdFormula(colLetter(c), dataStart, dataEnd);
           rSd.getCell(c).numFmt = '0.00';
         }
-        styleSummaryRow(rSd, sc, sc + 10, false);
+        styleSummaryRow(rSd, sc, sc + 12, false);
       }
 
       baseRow += 3 + maxParticipants + 4;
     }
 
     ws.columns = [
-      24, 9, 12, 10, 8, 8, 10, 8, 8, 14, 10,
+      24, 9, 12, 10, 7, 8, 8, 10, 7, 8, 8, 14, 10,
       3,
-      24, 9, 12, 10, 8, 8, 10, 8, 8, 14, 10,
+      24, 9, 12, 10, 7, 8, 8, 10, 7, 8, 8, 14, 10,
     ].map((width) => ({ width }));
   };
 
@@ -977,11 +1041,12 @@ export async function buildUepgExcelWorkbookBuffer(
     const w2: Array<number | null> = [];
     const w3: Array<number | null> = [];
     gList.forEach((p) => {
+      const side = p.__side || 'AUTO';
       const tp = extractTimepointSessions(p);
-      const l0 = extractEasyshadeLAB(tp.inicial);
-      const l1 = extractEasyshadeLAB(tp.sessao1);
-      const l2 = extractEasyshadeLAB(tp.sessao2);
-      const l3 = extractEasyshadeLAB(tp.mes1);
+      const l0 = extractEasyshadeLAB(tp.inicial, side);
+      const l1 = extractEasyshadeLAB(tp.sessao1, side);
+      const l2 = extractEasyshadeLAB(tp.sessao2, side);
+      const l3 = extractEasyshadeLAB(tp.mes1, side);
       w0.push(l0 ? calculateWID(l0.L, l0.a, l0.b) : null);
       w1.push(l1 ? calculateWID(l1.L, l1.a, l1.b) : null);
       w2.push(l2 ? calculateWID(l2.L, l2.a, l2.b) : null);
@@ -995,15 +1060,17 @@ export async function buildUepgExcelWorkbookBuffer(
   });
 
   const sdSeries: ChartSeries[] = groupsToRender.map(([gName, gList], gIdx) => {
-    const cols: Array<Array<number | null>> = [[], [], [], [], [], []];
+    const cols: Array<Array<number | null>> = [[], [], [], [], [], [], [], []];
     gList.forEach((p) => {
       const { s1Raw, s2Raw } = extractTimepointSessions(p);
       cols[0].push(s1Raw?.painScore0h ?? null);
-      cols[1].push(s1Raw?.painScore24h ?? null);
-      cols[2].push(s1Raw?.painScore48h ?? null);
-      cols[3].push(s2Raw?.painScore0h ?? null);
-      cols[4].push(s2Raw?.painScore24h ?? null);
-      cols[5].push(s2Raw?.painScore48h ?? null);
+      cols[1].push(s1Raw?.painScore1h ?? null);
+      cols[2].push(s1Raw?.painScore24h ?? null);
+      cols[3].push(s1Raw?.painScore48h ?? null);
+      cols[4].push(s2Raw?.painScore0h ?? null);
+      cols[5].push(s2Raw?.painScore1h ?? null);
+      cols[6].push(s2Raw?.painScore24h ?? null);
+      cols[7].push(s2Raw?.painScore48h ?? null);
     });
     return {
       name: gName,
@@ -1066,7 +1133,7 @@ export async function buildUepgExcelWorkbookBuffer(
     title: 'Sensibilidade Dentária (SD VAS 0–10)',
     subtitle: 'Média de intensidade dolorosa por sessão e tempo',
     yAxisLabel: 'EVA (0–10)',
-    categories: ['1ª Imed.', '1ª 24h', '1ª 48h', '2ª Imed.', '2ª 24h', '2ª 48h'],
+    categories: ['1ª 0h', '1ª 1h', '1ª 24h', '1ª 48h', '2ª 0h', '2ª 1h', '2ª 24h', '2ª 48h'],
     series: sdSeries,
     width: 620,
     height: 340,

@@ -52,7 +52,18 @@ export async function GET(req: Request) {
       orderBy: { createdAt: 'desc' },
     });
 
-    return NextResponse.json({ success: true, alerts });
+    const isBlinded = Boolean((auth.member as any)?.isBlinded);
+    const sanitizedAlerts = isBlinded
+      ? alerts.map((a) => ({
+          ...a,
+          participant: a.participant
+            ? { ...a.participant, group: 'OCULTO (Avaliador Cego)' }
+            : a.participant,
+          session: a.session ? { ...a.session, notes: null } : a.session,
+        }))
+      : alerts;
+
+    return NextResponse.json({ success: true, alerts: sanitizedAlerts });
   } catch (error) {
     console.error('Erro ao buscar alertas clínicos:', error);
     return NextResponse.json(

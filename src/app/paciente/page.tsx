@@ -64,6 +64,9 @@ type FormItem = {
   description: string | null;
   occurrence?: string;
   modality?: 'SESSION' | 'TIME_BASED';
+  activeSessionNumber?: number | null;
+  activeTimePoint?: '0h' | '1h' | '24h' | '48h' | null;
+  responseCount?: number;
   questions: FormQuestionItem[];
   expirationHours: number;
   allowLate: boolean;
@@ -91,6 +94,8 @@ type ParticipantData = {
   ethicsNumber: string;
   ethicsContacts: string;
   researcherPhone?: string | null;
+  hasSignedTcle?: boolean;
+  tcleSignedAt?: string | null;
   totalSessions?: number;
   maxCompletedSession?: number;
   sessions: ParticipantSession[];
@@ -269,28 +274,21 @@ function PacienteContent() {
 
     const initialAnswers: Record<string, FormAnswerValue> = { ...(form.myAnswers || {}) };
 
-    // Inicializa perguntas VAS caso não haja resposta prévia, respeitando perguntas-filtro (gate questions)
+    // Inicializa apenas estado do gate caso já exista resposta salva anteriormente;
+    // NÃO pré-preenche 0 em escalas VAS sem gate (ex: OES/Satisfação) para evitar viés metodológico de ancoragem em 0.0
     (form.questions || []).forEach((q: FormQuestionItem) => {
       const qKey = String(q.id);
-      if (q.type === 'vas') {
-        if (!q.enableGateQuestion) {
-          if (initialAnswers[qKey] === undefined && initialAnswers[q.id] === undefined) {
-            initialAnswers[qKey] = 0;
-            initialAnswers[q.id] = 0;
-          }
-        } else {
-          // Se já havia resposta salva anteriormente, reconstrói o estado do gate
-          const existingScore = initialAnswers[qKey] ?? initialAnswers[q.id];
-          const existingGate = initialAnswers[`${qKey}_gate`] ?? initialAnswers[`${q.id}_gate`];
-          if (existingGate === undefined && existingScore !== undefined && existingScore !== null) {
-            const num = Number(existingScore);
-            if (num > 0) {
-              initialAnswers[`${qKey}_gate`] = 'sim';
-              initialAnswers[`${q.id}_gate`] = 'sim';
-            } else if (form.myAnswers) {
-              initialAnswers[`${qKey}_gate`] = 'nao';
-              initialAnswers[`${q.id}_gate`] = 'nao';
-            }
+      if (q.type === 'vas' && q.enableGateQuestion) {
+        const existingScore = initialAnswers[qKey] ?? initialAnswers[q.id];
+        const existingGate = initialAnswers[`${qKey}_gate`] ?? initialAnswers[`${q.id}_gate`];
+        if (existingGate === undefined && existingScore !== undefined && existingScore !== null) {
+          const num = Number(existingScore);
+          if (num > 0) {
+            initialAnswers[`${qKey}_gate`] = 'sim';
+            initialAnswers[`${q.id}_gate`] = 'sim';
+          } else if (form.myAnswers) {
+            initialAnswers[`${qKey}_gate`] = 'nao';
+            initialAnswers[`${q.id}_gate`] = 'nao';
           }
         }
       }
@@ -302,13 +300,17 @@ function PacienteContent() {
   const getWhatsAppTarget = () => {
     if (participant?.researcherPhone) {
       const clean = participant.researcherPhone.replace(/\D/g, '');
-      if (clean.length >= 10) return clean.startsWith('55') ? clean : `55${clean}`;
+      if (clean.length >= 10 && clean.length <= 13) {
+        return clean.startsWith('55') ? clean : `55${clean}`;
+      }
     }
     if (participant?.ethicsContacts) {
-      const clean = participant.ethicsContacts.replace(/\D/g, '');
-      if (clean.length >= 10) return clean.startsWith('55') ? clean : `55${clean}`;
+      const phoneMatch = participant.ethicsContacts.match(/(?:\+?55\s*)?\(?(\d{2})\)?\s*(9?\d{4})[-\s]?(\d{4})/);
+      if (phoneMatch) {
+        return `55${phoneMatch[1]}${phoneMatch[2]}${phoneMatch[3]}`;
+      }
     }
-    return '5542999999999';
+    return '';
   };
 
   const loadParticipant = async (
@@ -444,24 +446,85 @@ function PacienteContent() {
     return val !== undefined && val !== null && val !== '';
   };
 
+  // Determina se uma pergunta condicional deve ser pulada (Skip Logic clínica)
+  const shouldSkipQuestion = (q: FormQuestionItem | undefined, answersMap: Record<string, FormAnswerValue>): boolean => {
+    if (!q || !selectedForm) return false;
+    const qId = String(q.id).toLowerCase();
+    const qTitle = (q.title || '').toLowerCase();
+
+    // Verificar se houve gate "Não tive dor" na pergunta principal de dor deste formulário
+    const hasNoPainGate = selectedForm.questions.some(( item ) => {
+      if (item.type !== 'vas' || !item.enableGateQuestion) return false;
+      const g = answersMap[`${item.id}_gate`];
+      return g === 'nao';
+    });
+
+    if (hasNoPainGate) {
+      if (
+        qId === 'q_sens_type' ||
+        qId === 'q_analgesic' ||
+        qId === 'q_analgesic_details' ||
+        qTitle.includes('tipo de sensibilidade') ||
+        qTitle.includes('analgésico') ||
+        qTitle.includes('caso tenha tomado medicação')
+      ) {
+        return true;
+      }
+    }
+
+    // Se respondeu "Não" para uso de analgésico, pula pergunta de qual remédio/dosagem
+    const analgAnswer = answersMap['q_analgesic'];
+    if (
+      (analgAnswer === 'Não' || analgAnswer === 'nao' || analgAnswer === false) &&
+      (qId === 'q_analgesic_details' || qTitle.includes('caso tenha tomado medicação'))
+    ) {
+      return true;
+    }
+
+    return false;
+  };
+
   const handleNextStep = () => {
     if (!selectedForm) return;
     const currentQ = selectedForm.questions[currentStepIndex];
     if (currentQ && !isStepAnswered(currentQ)) {
-      setStepHint('Por favor, selecione sua resposta para continuar.');
+      setStepHint('Por favor, selecione ou toque na escala para registrar sua resposta.');
       return;
     }
     setStepHint(null);
-    if (currentStepIndex < selectedForm.questions.length - 1) {
-      setCurrentStepIndex((prev) => prev + 1);
+    let nextIdx = currentStepIndex + 1;
+    while (
+      nextIdx < selectedForm.questions.length - 1 &&
+      shouldSkipQuestion(selectedForm.questions[nextIdx], formAnswers)
+    ) {
+      nextIdx++;
+    }
+    if (nextIdx < selectedForm.questions.length && !shouldSkipQuestion(selectedForm.questions[nextIdx], formAnswers)) {
+      setCurrentStepIndex(nextIdx);
+    } else if (nextIdx >= selectedForm.questions.length || shouldSkipQuestion(selectedForm.questions[nextIdx], formAnswers)) {
+      // Se todas as próximas etapas são puladas (ex: "Não tive dor" seguido apenas de perguntas de dor/medicação), avança até a última etapa válida ou submete
+      const lastNonSkipped = (() => {
+        for (let i = selectedForm.questions.length - 1; i > currentStepIndex; i--) {
+          if (!shouldSkipQuestion(selectedForm.questions[i], formAnswers)) return i;
+        }
+        return -1;
+      })();
+      if (lastNonSkipped !== -1) {
+        setCurrentStepIndex(lastNonSkipped);
+      } else if (!isReadOnly) {
+        handleSubmitCustomForm();
+      }
     }
   };
 
   const handlePrevStep = () => {
     setStepHint(null);
-    if (currentStepIndex > 0) {
-      setCurrentStepIndex((prev) => prev - 1);
+    if (!selectedForm || currentStepIndex <= 0) return;
+    let prevIdx = currentStepIndex - 1;
+    while (prevIdx > 0 && shouldSkipQuestion(selectedForm.questions[prevIdx], formAnswers)) {
+      prevIdx--;
     }
+    setCurrentStepIndex(Math.max(0, prevIdx));
   };
 
   const handleSubmitCustomForm = async (e?: React.FormEvent) => {
@@ -474,10 +537,11 @@ function PacienteContent() {
       return;
     }
 
-    // Validação preventiva de todas as perguntas obrigatórias
+    // Validação preventiva de todas as perguntas obrigatórias (ignorando perguntas puladas por Skip Logic)
     const missing = selectedForm.questions.filter((q) => {
       if (q.type === 'instruction') return false;
       if (!q.required) return false;
+      if (shouldSkipQuestion(q, formAnswers)) return false;
       return !isStepAnswered(q);
     });
 
@@ -502,6 +566,9 @@ function PacienteContent() {
           formId: selectedForm.id,
           participantId: participant.id,
           answers: formAnswers,
+          sessionNumber: selectedForm.activeSessionNumber ?? null,
+          timePoint: selectedForm.activeTimePoint ?? null,
+          occurrenceLabel: selectedForm.occurrence ?? null,
         }),
       });
 
@@ -546,12 +613,19 @@ function PacienteContent() {
           </div>
 
           <div className="mb-4 p-3 bg-slate-50 rounded-2xl border border-slate-200 space-y-1.5 text-xs">
-            <span className="font-bold text-slate-700 text-[11px] uppercase tracking-wider block">Estudos localizados:</span>
+            <span className="font-bold text-slate-700 text-[11px] uppercase tracking-wider block">
+              Toque no estudo desejado para entrar:
+            </span>
             {collisionOptions.map((opt) => (
-              <div key={opt.participantId} className="flex items-center justify-between py-1 border-b border-slate-100 last:border-b-0">
-                <span className="font-semibold text-slate-800 truncate max-w-[220px]">{opt.projectName}</span>
-                <span className="text-[10px] text-slate-400 font-mono">CPF final {opt.maskedCpf.slice(-3)}</span>
-              </div>
+              <button
+                key={opt.participantId}
+                type="button"
+                onClick={() => loadParticipant(null, opt.participantId, opt.projectId)}
+                className="w-full text-left flex items-center justify-between py-2 px-2.5 rounded-xl hover:bg-blue-50 border border-transparent hover:border-blue-200 transition cursor-pointer"
+              >
+                <span className="font-bold text-blue-900 truncate max-w-[210px]">{opt.projectName}</span>
+                <span className="text-[10px] text-blue-600 font-bold">Selecionar →</span>
+              </button>
             ))}
           </div>
 
@@ -747,19 +821,44 @@ function PacienteContent() {
               </div>
 
               <div className="flex flex-col items-end gap-1.5">
-                <span className="px-3 py-1 bg-white/20 backdrop-blur-md border border-white/25 text-white rounded-full text-xs font-mono font-bold tracking-wider">
-                  {participant.researchCode}
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="px-3 py-1 bg-white/20 backdrop-blur-md border border-white/25 text-white rounded-full text-xs font-mono font-bold tracking-wider">
+                    {participant.researchCode}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setParticipant(null);
+                      setSelectedForm(null);
+                      setInputCode('');
+                      if (typeof window !== 'undefined') {
+                        window.history.replaceState({}, '', '/paciente');
+                      }
+                    }}
+                    className="px-2 py-1 bg-white/10 hover:bg-white/25 border border-white/20 text-white rounded-full text-[10px] font-bold transition cursor-pointer"
+                    title="Sair ou trocar código de participante"
+                  >
+                    Sair
+                  </button>
+                </div>
                 {participant.id && (
                   <a
-                    href={`/tcle/${participant.id}/pdf`}
+                    href={participant.hasSignedTcle ? `/tcle/${participant.id}/pdf` : `/tcle/${participant.id}`}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="px-2.5 py-1 bg-white/15 hover:bg-white/25 border border-white/20 text-white rounded-lg text-[10px] font-bold transition flex items-center space-x-1 cursor-pointer"
-                    title="Visualizar documento oficial do TCLE assinado em PDF"
+                    className={`px-2.5 py-1 border text-white rounded-lg text-[10px] font-bold transition flex items-center space-x-1 cursor-pointer ${
+                      participant.hasSignedTcle
+                        ? 'bg-white/15 hover:bg-white/25 border-white/20'
+                        : 'bg-amber-500/90 hover:bg-amber-500 border-amber-300 shadow-xs'
+                    }`}
+                    title={
+                      participant.hasSignedTcle
+                        ? 'Visualizar documento oficial do TCLE assinado em PDF'
+                        : 'Assinar Termo de Consentimento Livre e Esclarecido (TCLE)'
+                    }
                   >
                     <FileText className="w-3 h-3" />
-                    <span>TCLE (PDF)</span>
+                    <span>{participant.hasSignedTcle ? 'TCLE (PDF)' : 'Assinar TCLE'}</span>
                   </a>
                 )}
               </div>
@@ -861,17 +960,23 @@ function PacienteContent() {
                     <li>Escove os dentes suavemente com cerdas macias e bocheche com água morna.</li>
                     <li>Entre em contato imediatamente com o pesquisador responsável pelo botão abaixo:</li>
                   </ul>
-                  <a
-                    href={`https://wa.me/${getWhatsAppTarget()}?text=${encodeURIComponent(
-                      `[ALERTA CLÍNICO UEPG] Olá! Sou o voluntário ${participant?.patientName} (${participant?.researchCode}) da pesquisa "${participant?.projectName}". Registrei agora desconforto no questionário "${friendlyActiveForm?.friendlyTitle || selectedForm?.title}" e gostaria de suporte da equipe de pesquisa.`
-                    )}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="w-full py-3 bg-red-600 hover:bg-red-700 text-white font-bold text-xs rounded-xl shadow-md transition flex items-center justify-center space-x-2"
-                  >
-                    <Phone className="w-4 h-4" />
-                    <span>Falar com o pesquisador responsável (WhatsApp)</span>
-                  </a>
+                  {getWhatsAppTarget() ? (
+                    <a
+                      href={`https://wa.me/${getWhatsAppTarget()}?text=${encodeURIComponent(
+                        `[ALERTA CLÍNICO UEPG] Olá! Sou o voluntário ${participant?.patientName} (${participant?.researchCode}) da pesquisa "${participant?.projectName}". Registrei agora desconforto no questionário "${friendlyActiveForm?.friendlyTitle || selectedForm?.title}" e gostaria de suporte da equipe de pesquisa.`
+                      )}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full py-3 bg-red-600 hover:bg-red-700 text-white font-bold text-xs rounded-xl shadow-md transition flex items-center justify-center space-x-2"
+                    >
+                      <Phone className="w-4 h-4" />
+                      <span>Falar com o pesquisador responsável (WhatsApp)</span>
+                    </a>
+                  ) : (
+                    <div className="p-2.5 bg-white border border-red-200 rounded-xl text-[11px] text-red-900 font-semibold">
+                      Contato da equipe / CEP: {participant?.ethicsContacts || 'Procure a clínica odontológica da UEPG.'}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -895,6 +1000,43 @@ function PacienteContent() {
             <div className="space-y-5 flex-1 flex flex-col justify-between">
               
               <div className="space-y-4">
+                {/* 0. AVISO DE TCLE PENDENTE QUANDO AINDA NÃO ASSINADO */}
+                {participant.hasSignedTcle === false && (
+                  <div className="p-4 bg-amber-50 border-2 border-amber-300 rounded-2xl flex items-center justify-between gap-3 shadow-2xs">
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-amber-950">Termo de Consentimento pendente</p>
+                      <p className="text-[11px] text-amber-800 mt-0.5 leading-snug">
+                        Leia e assine digitalmente o seu TCLE na tela do celular antes ou durante a consulta.
+                      </p>
+                    </div>
+                    <a
+                      href={`/tcle/${participant.id}`}
+                      className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-xl shrink-0 shadow-xs transition"
+                    >
+                      Assinar agora
+                    </a>
+                  </div>
+                )}
+
+                {/* SELETOR DE OUTROS ESTUDOS CASO O PACIENTE PARTICIPE DE MAIS DE UMA PESQUISA */}
+                {participant.otherStudies && participant.otherStudies.length > 0 && (
+                  <div className="p-3 bg-slate-100/80 border border-slate-200 rounded-2xl flex items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-600 font-semibold">Outro estudo vinculado:</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {participant.otherStudies.map((os) => (
+                        <button
+                          key={os.participantId}
+                          type="button"
+                          onClick={() => loadParticipant(os.researchCode, os.participantId, os.projectId)}
+                          className="px-2.5 py-1 bg-white hover:bg-blue-50 text-blue-700 border border-slate-300 rounded-lg text-[11px] font-bold transition cursor-pointer"
+                        >
+                          {os.projectName}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {/* 1. SE HOUVER QUESTIONÁRIO PENDENTE: CARTÃO DE DESTAQUE COM NOMENCLATURA AMIGÁVEL */}
                 {primaryPendingForm ? (() => {
                   const friendly = getPatientFriendlyForm(primaryPendingForm);
@@ -1242,7 +1384,11 @@ function PacienteContent() {
                           { label: 'Sim', val: 'Sim', bgActive: 'bg-emerald-600 border-emerald-600 text-white ring-2 ring-emerald-300' },
                           { label: 'Não', val: 'Não', bgActive: 'bg-slate-700 border-slate-700 text-white ring-2 ring-slate-300' },
                         ].map((item) => {
-                          const isSelected = currentAnswer === item.val;
+                          const normAns = typeof currentAnswer === 'string' ? currentAnswer.toLowerCase() : currentAnswer;
+                          const isSelected =
+                            item.val === 'Sim'
+                              ? normAns === 'sim' || currentAnswer === true
+                              : normAns === 'não' || normAns === 'nao' || currentAnswer === false;
                           return (
                             <button
                               key={item.val}
@@ -1278,12 +1424,14 @@ function PacienteContent() {
                     const isBlockedNoPain = isGateEnabled && gateVal === 'nao';
 
                     const currentAnswer = formAnswers[qIdStr] ?? formAnswers[currentQuestion.id];
+                    const hasTouchedVas =
+                      currentAnswer !== undefined && currentAnswer !== null && currentAnswer !== '';
                     const vasVal =
                       typeof currentAnswer === 'number'
                         ? currentAnswer
-                        : typeof currentAnswer === 'string' && !isNaN(Number(currentAnswer))
+                        : typeof currentAnswer === 'string' && !isNaN(Number(currentAnswer)) && currentAnswer !== ''
                         ? Number(currentAnswer)
-                        : 0;
+                        : 5;
 
                     const cleanMinLabel =
                       (currentQuestion.minLabel || 'Ausente / Mínimo')
@@ -1377,7 +1525,9 @@ function PacienteContent() {
                             <p className="text-xs text-slate-500 italic text-center">
                               {isReadOnly
                                 ? 'Posição assinalada na escala visual contínua:'
-                                : 'Deslize o marcador na linha até o ponto que melhor representa o que você sentiu:'}
+                                : hasTouchedVas
+                                ? 'Posição registrada — você pode ajustar deslizando o marcador:'
+                                : 'Toque ou deslize o marcador na barra abaixo para registrar sua avaliação:'}
                             </p>
 
                             <div className="relative flex items-center py-4 px-1">
@@ -1537,6 +1687,14 @@ function PacienteContent() {
                     </div>
                   )}
                 </div>
+
+                {/* ALERTA DE ERRO DE ENVIO OU CONEXÃO */}
+                {formError && (
+                  <div className="p-3 bg-red-50 border border-red-300 rounded-xl text-xs text-red-800 font-bold flex items-center gap-2 animate-fadeIn">
+                    <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                    <span>{formError}</span>
+                  </div>
+                )}
 
                 {/* ALERTA INLINE CASO TENTE AVANÇAR SEM RESPONDER */}
                 {stepHint && (

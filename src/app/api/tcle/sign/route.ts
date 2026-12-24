@@ -134,19 +134,72 @@ export async function POST(req: Request) {
 
     const participant = await prisma.participant.findUnique({
       where: { id: participantId },
-      include: { patient: true, project: { include: { consentForm: true } } },
+      include: {
+        patient: true,
+        project: { include: { consentForm: true } },
+        signatures: { orderBy: { signedAt: 'desc' }, take: 1 },
+      },
     });
 
     if (!participant) {
       return NextResponse.json({ error: 'Participante não encontrado.' }, { status: 404 });
     }
 
+    // Evita re-assinatura duplicada acidental (retorna a assinatura oficial já registrada)
+    if (participant.signatures && participant.signatures.length > 0) {
+      const existingSig = participant.signatures[0];
+      return NextResponse.json({
+        success: true,
+        signatureId: existingSig.id,
+        signedAt: existingSig.signedAt,
+        signatureHash: existingSig.signatureHash,
+        isAssent: existingSig.isAssent,
+        guardianName: existingSig.guardianName,
+        guardianRelationship: existingSig.guardianRelationship,
+        audit: {
+          ipAddress: existingSig.ipAddress,
+          userAgent: existingSig.userAgent,
+          hash: existingSig.signatureHash,
+        },
+      });
+    }
+
+    // Recalcular no servidor se o participante é menor de 18 anos (não confiar apenas no cliente)
+    let serverIsMinor = false;
+    if (participant.patient.dateOfBirth) {
+      const dob = new Date(participant.patient.dateOfBirth);
+      if (!isNaN(dob.getTime())) {
+        const today = new Date();
+        let age = today.getFullYear() - dob.getFullYear();
+        const m = today.getMonth() - dob.getMonth();
+        if (m < 0 || (m === 0 && today.getDate() < dob.getDate())) age--;
+        serverIsMinor = age < 18;
+      }
+    }
+    const effectiveIsAssent = Boolean(isAssent || serverIsMinor);
+
+    if (effectiveIsAssent) {
+      const cleanGuardianCpf = (guardianCpf || '').replace(/\D/g, '');
+      if (!guardianName?.trim() || cleanGuardianCpf.length !== 11 || !guardianSignatureData) {
+        return NextResponse.json(
+          {
+            error:
+              'Para participantes menores de 18 anos (TALE), nome completo, CPF válido de 11 dígitos e assinatura do responsável legal são obrigatórios.',
+          },
+          { status: 400 }
+        );
+      }
+    }
+
     // Se consentFormId não veio, pega o consentForm do projeto ou o primeiro ativo
-    let targetFormId = consentFormId || participant.project.consentForm?.id;
-    if (!targetFormId) {
+    let activeConsentRecord = participant.project.consentForm;
+    let targetFormId = consentFormId || activeConsentRecord?.id;
+    if (!targetFormId || String(targetFormId).startsWith('default-')) {
       // Se ainda não existir ConsentForm persistido, cria um automaticamente para o projeto
-      const newConsent = await prisma.consentForm.create({
-        data: {
+      activeConsentRecord = await prisma.consentForm.upsert({
+        where: { projectId: participant.projectId },
+        update: {},
+        create: {
           projectId: participant.projectId,
           title: participant.project.name || OFFICIAL_UEPG_TCLE.title,
           responsibleResearcher: OFFICIAL_UEPG_TCLE.responsibleResearcher,
@@ -158,7 +211,7 @@ export async function POST(req: Request) {
           assentContentMarkdown: OFFICIAL_UEPG_TCLE.assentContentMarkdown,
         },
       });
-      targetFormId = newConsent.id;
+      targetFormId = activeConsentRecord.id;
     }
 
     const reqHeaders = await headers();
@@ -169,15 +222,21 @@ export async function POST(req: Request) {
     const userAgent = reqHeaders.get('user-agent') || 'Navegador Web / Celular';
     const signedAt = new Date();
 
-    // Cálculo do Hash SHA-256 de validação criptográfica (CNS 466/12 e LGPD)
+    const signedTextContent = effectiveIsAssent
+      ? activeConsentRecord?.assentContentMarkdown || activeConsentRecord?.contentMarkdown || OFFICIAL_UEPG_TCLE.assentContentMarkdown
+      : activeConsentRecord?.contentMarkdown || OFFICIAL_UEPG_TCLE.contentMarkdown;
+
+    // Cálculo do Hash SHA-256 de validação criptográfica incluindo o conteúdo integral do documento (CNS 466/12 e LGPD)
     const signatureHash = generateSignatureHash({
       participantId: participant.id,
       cpf: participant.patient.cpf,
       signedAt,
       consentFormId: targetFormId,
       signatureData,
-      isAssent: Boolean(isAssent),
+      isAssent: effectiveIsAssent,
       guardianCpf,
+      guardianSignatureData,
+      documentContent: signedTextContent,
     });
 
     const signature = await prisma.consentSignature.create({
@@ -190,9 +249,9 @@ export async function POST(req: Request) {
         signatureHash: signatureHash,
         ipAddress: ipAddress,
         userAgent: userAgent,
-        isAssent: Boolean(isAssent),
-        guardianName: guardianName || null,
-        guardianCpf: guardianCpf || null,
+        isAssent: effectiveIsAssent,
+        guardianName: guardianName?.trim() || null,
+        guardianCpf: guardianCpf?.trim() || null,
         guardianRelationship: guardianRelationship || null,
         guardianSignatureData: guardianSignatureData || null,
         signedAt: signedAt,

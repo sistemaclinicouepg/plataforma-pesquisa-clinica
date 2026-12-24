@@ -11,16 +11,50 @@ export async function GET(req: Request) {
 
     const { searchParams } = new URL(req.url);
     const search = searchParams.get('q')?.trim() || '';
+    const isAdmin =
+      currentUser.role === 'ADMIN' ||
+      currentUser.email === 'admin@uepg.br' ||
+      currentUser.email === 'administrador@uepg.br' ||
+      currentUser.email === 'alessandra@uepg.br';
 
-    const patients = await prisma.patient.findMany({
-      where: search ? {
-        OR: [
-          { fullName: { contains: search, mode: 'insensitive' } },
-          { cpf: { contains: search } },
-          { phoneWhatsApp: { contains: search } },
-          { email: { contains: search, mode: 'insensitive' } },
-        ]
-      } : undefined,
+    // Para não-administradores, restringir pacientes apenas aos projetos onde o usuário é membro e mascarar grupos se for avaliador cego
+    let allowedProjectMap = new Map<string, boolean>();
+    if (!isAdmin) {
+      const memberships = await prisma.projectMember.findMany({
+        where: { userId: currentUser.id },
+        select: { projectId: true, isBlinded: true },
+      });
+      for (const m of memberships) {
+        allowedProjectMap.set(m.projectId, Boolean(m.isBlinded));
+      }
+    }
+
+    const searchFilter = search
+      ? {
+          OR: [
+            { fullName: { contains: search, mode: 'insensitive' as const } },
+            { cpf: { contains: search } },
+            { phoneWhatsApp: { contains: search } },
+            { email: { contains: search, mode: 'insensitive' as const } },
+          ],
+        }
+      : {};
+
+    const whereClause = isAdmin
+      ? Object.keys(searchFilter).length > 0
+        ? searchFilter
+        : undefined
+      : {
+          ...searchFilter,
+          participations: {
+            some: {
+              projectId: { in: Array.from(allowedProjectMap.keys()) },
+            },
+          },
+        };
+
+    const rawPatients = await prisma.patient.findMany({
+      where: whereClause,
       orderBy: { createdAt: 'desc' },
       include: {
         participations: {
@@ -30,19 +64,32 @@ export async function GET(req: Request) {
                 id: true,
                 name: true,
                 status: true,
-              }
+              },
             },
             sessions: {
               select: {
                 id: true,
                 sessionNumber: true,
                 sessionDate: true,
-              }
-            }
-          }
-        }
-      }
+              },
+            },
+          },
+        },
+      },
     });
+
+    const patients = isAdmin
+      ? rawPatients
+      : rawPatients.map((pt) => ({
+          ...pt,
+          participations: pt.participations
+            .filter((part) => allowedProjectMap.has(part.projectId))
+            .map((part) =>
+              allowedProjectMap.get(part.projectId)
+                ? { ...part, group: 'OCULTO (Avaliador Cego)' }
+                : part
+            ),
+        }));
 
     return NextResponse.json({ patients });
   } catch (error: any) {

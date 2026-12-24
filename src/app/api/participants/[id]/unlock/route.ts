@@ -36,11 +36,13 @@ export async function POST(
     const {
       sessionId,
       sessionNumber,
-      moment, // '1h' | '24h' | '48h'
+      moment, // '0h' | '1h' | '24h' | '48h'
       formId,
-      releaseMode, // 'AUTO' | 'MANUAL'
+      releaseMode: rawReleaseMode, // 'AUTO' | 'MANUAL'
+      mode: rawMode,
       action, // 'UNLOCK_MOMENT' | 'LOCK_MOMENT' | 'UNLOCK_ALL' | 'SET_MODE' | 'UNLOCK_FORM' | 'LOCK_FORM'
     } = body;
+    const releaseMode = rawReleaseMode || rawMode;
 
     // Localizar a sessão alvo
     let targetSession = sessionId

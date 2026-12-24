@@ -1628,40 +1628,65 @@ function DashboardContent() {
   const handleAutoRandomize = () => {
     if (!availableStudyGroups || availableStudyGroups.length === 0) return;
 
-    const isSplitMouth = studyProtocol.studyDesign === 'SPLIT_MOUTH' ||
-      availableStudyGroups.some((g) => g.toLowerCase().includes('direito') || g.toLowerCase().includes('boca'));
+    // Detecta se os grupos já estão pré-formatados como pares de Boca Dividida (ex: "Direita: HP 6% / Esquerda: CP 37%")
+    const hasPreformattedSplitGroups = availableStudyGroups.some(
+      (g) => /direit[oa]/i.test(g) && /esquerd[oa]/i.test(g)
+    );
+    const isSplitMouth = studyProtocol.studyDesign === 'SPLIT_MOUTH';
 
-    if (isSplitMouth && availableStudyGroups.length >= 2) {
+    if (isSplitMouth && !hasPreformattedSplitGroups && availableStudyGroups.length >= 2) {
       const gA = availableStudyGroups[0];
       const gB = availableStudyGroups[1];
-      const combo1 = `Direito: ${gA} | Esquerdo: ${gB}`;
-      const combo2 = `Direito: ${gB} | Esquerdo: ${gA}`;
-
-      const count1 = (project?.participants || []).filter((p) => p.group === combo1).length;
-      const count2 = (project?.participants || []).filter((p) => p.group === combo2).length;
-
-      let selectedCombo = '';
-      if (count1 < count2) {
-        selectedCombo = combo1;
-      } else if (count2 < count1) {
-        selectedCombo = combo2;
-      } else {
-        selectedCombo = Math.random() < 0.5 ? combo1 : combo2;
-      }
+      const combos = [
+        `Direito: ${gA} | Esquerdo: ${gB}`,
+        `Direito: ${gB} | Esquerdo: ${gA}`,
+      ];
+      // Randomização em blocos permutados (tamanho de bloco = 4) para preservar Allocation Concealment (CONSORT Item 9)
+      const allocatedCount = (project?.participants || []).filter((p) => combos.includes(p.group || '')).length;
+      const blockPos = allocatedCount % 4;
+      const blockStart = allocatedCount - blockPos;
+      const currentBlockParticipants = (project?.participants || [])
+        .filter((p) => combos.includes(p.group || ''))
+        .slice(blockStart);
+      const c1InBlock = currentBlockParticipants.filter((p) => p.group === combos[0]).length;
+      const c2InBlock = currentBlockParticipants.filter((p) => p.group === combos[1]).length;
+      const rem1 = Math.max(0, 2 - c1InBlock);
+      const rem2 = Math.max(0, 2 - c2InBlock);
+      const totalRem = rem1 + rem2;
+      const selectedCombo =
+        totalRem === 0
+          ? combos[Math.random() < 0.5 ? 0 : 1]
+          : Math.random() < rem1 / totalRem
+          ? combos[0]
+          : combos[1];
       setAllocatedGroupInput(selectedCombo);
       return;
     }
 
-    // Grupos Paralelos: Selecionar o grupo com menor frequência para manter balanceamento
-    const groupCounts = availableStudyGroups.map((grp) => ({
-      grp,
-      count: (project?.participants || []).filter((p) => p.group === grp).length,
-    }));
+    // Randomização em Blocos Permutados (bloco = 2 * K grupos) com probabilidade ponderada pelos slots restantes no bloco atual
+    // Evita previsibilidade determinística antes do sorteio (CONSORT Item 9 - Allocation Concealment)
+    const k = availableStudyGroups.length;
+    const blockSize = k * 2;
+    const allocatedList = (project?.participants || []).filter(
+      (p) => p.group && availableStudyGroups.includes(p.group)
+    );
+    const blockStart = allocatedList.length - (allocatedList.length % blockSize);
+    const currentBlock = allocatedList.slice(blockStart);
 
-    const minCount = Math.min(...groupCounts.map((gc) => gc.count));
-    const candidateGroups = groupCounts.filter((gc) => gc.count === minCount);
-    const picked = candidateGroups[Math.floor(Math.random() * candidateGroups.length)].grp;
-    setAllocatedGroupInput(picked);
+    const weightedPool: string[] = [];
+    for (const grp of availableStudyGroups) {
+      const usedInBlock = currentBlock.filter((p) => p.group === grp).length;
+      const slotsLeft = Math.max(0, 2 - usedInBlock);
+      for (let s = 0; s < slotsLeft; s++) weightedPool.push(grp);
+    }
+
+    const poolToUse = weightedPool.length > 0 ? weightedPool : availableStudyGroups;
+    const arr = new Uint32Array(1);
+    const randIndex =
+      typeof crypto !== 'undefined' && crypto.getRandomValues
+        ? crypto.getRandomValues(arr)[0] % poolToUse.length
+        : Math.floor(Math.random() * poolToUse.length);
+    setAllocatedGroupInput(poolToUse[randIndex]);
   };
 
   const handleSaveAllocation = async (e: React.FormEvent) => {
@@ -2033,8 +2058,8 @@ function DashboardContent() {
       sessionDate: existing?.sessionDate
         ? new Date(existing.sessionDate).toISOString().split('T')[0]
         : new Date().toISOString().split('T')[0],
-      shadeRight: existing?.shadeRight || 'A3',
-      shadeLeft: existing?.shadeLeft || 'A3',
+      shadeRight: existing?.shadeRight || '',
+      shadeLeft: existing?.shadeLeft || '',
       painScore0h: existing?.painScore0h ?? 0,
       painScore1h: existing?.painScore1h ?? null,
       painScore24h: existing?.painScore24h ?? null,
@@ -2050,9 +2075,10 @@ function DashboardContent() {
     // Carregar ou inicializar modelos e aferições de cor detalhadas (VITA Classical, 3D e Easyshade)
     const savedColor = parseColorAssessmentData(existing?.notes);
     const protoSess = studyProtocol?.sessions?.find((s) => s.sessionNumber === sessionNumber);
+    const hasSessionColorModule = protoSess?.clinicalModules?.colorGuide === true;
     const sessionConfiguredModels: ColorAssessmentModel[] = (
       protoSess?.clinicalModules?.colorModels && protoSess.clinicalModules.colorModels.length > 0
-    ) ? protoSess.clinicalModules.colorModels : (protoSess?.clinicalModules?.colorGuide ? ['VITA_CLASSICAL'] : ['VITA_CLASSICAL']);
+    ) ? protoSess.clinicalModules.colorModels : (hasSessionColorModule ? ['VITA_CLASSICAL'] : []);
 
     if (savedColor) {
       setColorAssessment({
@@ -2143,9 +2169,33 @@ function DashboardContent() {
     e.preventDefault();
     if (!currentSessionForm.participantId) return;
 
-    const finalShadeRight = colorAssessment.vitaClassical?.shadeRight || currentSessionForm.shadeRight || 'A3';
-    const finalShadeLeft = colorAssessment.vitaClassical?.shadeLeft || currentSessionForm.shadeLeft || 'A3';
-    const notesWithColor = encodeColorAssessmentData(currentSessionForm.notes, colorAssessment);
+    const protoSessOnSave = studyProtocol?.sessions?.find(
+      (s) => s.sessionNumber === currentSessionForm.sessionNumber
+    );
+    const hasColorGuideOnSave = protoSessOnSave?.clinicalModules?.colorGuide === true;
+    const activeColorModels = hasColorGuideOnSave ? (colorAssessment.modelsUsed || []) : [];
+    const usesClassical = activeColorModels.includes('VITA_CLASSICAL');
+    const uses3D = activeColorModels.includes('VITA_3D');
+    const usesEasyshade = activeColorModels.includes('VITA_EASYSHADE');
+
+    const finalShadeRight = usesClassical
+      ? (colorAssessment.vitaClassical?.shadeRight || currentSessionForm.shadeRight || null)
+      : null;
+    const finalShadeLeft = usesClassical
+      ? (colorAssessment.vitaClassical?.shadeLeft || currentSessionForm.shadeLeft || null)
+      : null;
+
+    const sanitizedColorPayload = {
+      modelsUsed: activeColorModels,
+      ...(usesClassical ? { vitaClassical: colorAssessment.vitaClassical } : {}),
+      ...(uses3D ? { vita3D: colorAssessment.vita3D } : {}),
+      ...(usesEasyshade ? { easyshade: colorAssessment.easyshade } : {}),
+    };
+
+    const notesWithColor =
+      activeColorModels.length > 0
+        ? encodeColorAssessmentData(currentSessionForm.notes, sanitizedColorPayload)
+        : currentSessionForm.notes;
 
     const formData = {
       ...currentSessionForm,
@@ -2153,50 +2203,6 @@ function DashboardContent() {
       shadeRight: finalShadeRight,
       shadeLeft: finalShadeLeft,
     };
-
-    // Fecha o modal e atualiza a interface instantaneamente (0 ms de latência percebida)
-    setShowSessionModal(false);
-
-    setProject((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        participants: (prev.participants || []).map((p) => {
-          if (p.id !== formData.participantId) return p;
-          const existingSessions = p.sessions || [];
-          const sessionIndex = existingSessions.findIndex((s) => s.sessionNumber === formData.sessionNumber);
-          const prevSess = sessionIndex >= 0 ? existingSessions[sessionIndex] : null;
-          const updatedSession = {
-            id: prevSess ? prevSess.id : `temp_${Date.now()}`,
-            participantId: formData.participantId,
-            sessionNumber: formData.sessionNumber,
-            sessionType: formData.sessionType,
-            sessionDate: new Date(formData.sessionDate),
-            shadeRight: formData.shadeRight,
-            shadeLeft: formData.shadeLeft,
-            painScore0h: formData.painScore0h,
-            painScore1h: formData.painScore1h !== null ? formData.painScore1h : prevSess?.painScore1h ?? null,
-            painScore24h: formData.painScore24h !== null ? formData.painScore24h : prevSess?.painScore24h ?? null,
-            painScore48h: formData.painScore48h !== null ? formData.painScore48h : prevSess?.painScore48h ?? null,
-            gingivalIrritation: formData.gingivalIrritation,
-            adverseEvents: formData.adverseEvents,
-            operatorName: formData.operatorName,
-            evaluatorName: formData.evaluatorName,
-            notes: formData.notes,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-            alerts: [],
-          };
-          const newSessions = [...existingSessions];
-          if (sessionIndex >= 0) {
-            newSessions[sessionIndex] = updatedSession as any;
-          } else {
-            newSessions.push(updatedSession as any);
-          }
-          return { ...p, sessions: newSessions };
-        }),
-      };
-    });
 
     try {
       setSavingSession(true);
@@ -2212,7 +2218,7 @@ function DashboardContent() {
       });
 
       if (res.ok) {
-        // Gravar respostas dos formulários eCRF preenchidos durante o atendimento
+        // Gravar respostas dos formulários eCRF clínicos preenchidos pelo pesquisador durante o atendimento
         for (const [formId, answers] of Object.entries(sessionFormAnswers)) {
           if (answers && Object.keys(answers).length > 0) {
             try {
@@ -2224,6 +2230,7 @@ function DashboardContent() {
                   formId,
                   participantId: formData.participantId,
                   answers,
+                  sessionNumber: formData.sessionNumber,
                 }),
               });
             } catch (e) {
@@ -2231,17 +2238,93 @@ function DashboardContent() {
             }
           }
         }
+        // Fecha o modal apenas APÓS confirmação do servidor (evita perda dos dados digitados em caso de oscilação de rede na clínica)
+        setShowSessionModal(false);
         loadProject(true);
       } else {
         const errorData = await res.json().catch(() => ({}));
-        alert(errorData.error || 'Erro ao registrar sessão clínica.');
-        loadProject(true);
+        alert(errorData.error || 'Erro ao registrar sessão clínica. Seus dados continuam na tela para tentar novamente.');
       }
     } catch (err) {
       console.error('Erro ao salvar sessão clínica:', err);
-      alert('Erro de conexão ao salvar a sessão clínica. Verifique sua conexão com a internet e tente novamente.');
+      alert('Erro de conexão ao salvar a sessão clínica. Seus dados permanecem preenchidos — verifique a internet e clique em salvar novamente.');
     } finally {
       setSavingSession(false);
+    }
+  };
+
+  const handleDeleteClinicalSession = async (participantId: string, sessionNumber: number) => {
+    if (!confirm(`Deseja realmente excluir o registro da Sessão ${sessionNumber} deste participante? Esta ação ficará registrada na trilha de auditoria.`)) {
+      return;
+    }
+    try {
+      setSavingSession(true);
+      const authToken = typeof window !== 'undefined' ? localStorage.getItem('uepg_auth_token') : null;
+      const headers: Record<string, string> = {};
+      if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+      const res = await fetch(
+        `/api/participants/${participantId}/sessions?sessionNumber=${sessionNumber}`,
+        { method: 'DELETE', headers, credentials: 'include' }
+      );
+      if (res.ok) {
+        setShowSessionModal(false);
+        loadProject(true);
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        alert(errData.error || 'Não foi possível excluir a sessão.');
+      }
+    } catch {
+      alert('Erro de rede ao tentar excluir a sessão.');
+    } finally {
+      setSavingSession(false);
+    }
+  };
+
+  const handleResolveClinicalAlert = async (alertId: string) => {
+    const notes = prompt(
+      'Descreva brevemente a conduta clínica adotada para resolver este alerta de farmacovigilância:',
+      'Contato realizado com o voluntário e orientações clínicas prestadas.'
+    );
+    if (notes === null) return;
+    try {
+      const authToken = typeof window !== 'undefined' ? localStorage.getItem('uepg_auth_token') : null;
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+      const res = await fetch('/api/alerts', {
+        method: 'PATCH',
+        headers,
+        credentials: 'include',
+        body: JSON.stringify({
+          alertId,
+          status: 'RESOLVED',
+          resolutionNotes: notes.trim() || 'Atendimento e suporte prestados pela equipe.',
+        }),
+      });
+      if (res.ok) {
+        loadProject(true);
+      } else {
+        alert('Erro ao resolver alerta clínico.');
+      }
+    } catch {
+      alert('Falha de rede ao resolver alerta.');
+    }
+  };
+
+  const handleRestoreExcludedParticipant = async (partId: string) => {
+    if (!confirm('Deseja reintegrar este candidato para a fila de triagem (PENDING)?')) return;
+    try {
+      const authToken = typeof window !== 'undefined' ? localStorage.getItem('uepg_auth_token') : null;
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+      const res = await fetch(`/api/participants/${partId}`, {
+        method: 'PATCH',
+        headers,
+        credentials: 'include',
+        body: JSON.stringify({ status: 'PENDING', exclusionReason: null }),
+      });
+      if (res.ok) loadProject(true);
+    } catch {
+      alert('Erro ao reintegrar candidato.');
     }
   };
 
@@ -2963,6 +3046,72 @@ function DashboardContent() {
               </div>
             )}
 
+            {/* Painel de Alertas Vermelhos de Farmacovigilância Pendentes */}
+            {!isBlindedUser && Array.isArray((project as any).alerts) && (project as any).alerts.filter((a: any) => a.status === 'PENDING').length > 0 && (
+              <div className="p-4 bg-red-50 border-2 border-red-300 rounded-2xl space-y-2.5 shadow-xs">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-red-900 font-extrabold text-xs uppercase tracking-wider">
+                    <AlertTriangle className="w-4 h-4 text-red-600 animate-pulse shrink-0" />
+                    <span>
+                      Alertas Clínicos de Farmacovigilância Pendentes ({(project as any).alerts.filter((a: any) => a.status === 'PENDING').length})
+                    </span>
+                  </div>
+                  <span className="text-[10px] font-bold text-red-700 bg-red-100 px-2 py-0.5 rounded-full">
+                    Ação prioritária GCP
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {(project as any).alerts
+                    .filter((a: any) => a.status === 'PENDING')
+                    .slice(0, 5)
+                    .map((al: any) => {
+                      const rawPhone = (al.participant?.patient?.phoneWhatsApp || '').replace(/\D/g, '');
+                      const waPhone = rawPhone ? (rawPhone.startsWith('55') ? rawPhone : `55${rawPhone}`) : '';
+                      return (
+                        <div
+                          key={al.id}
+                          className="p-3 bg-white border border-red-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+                        >
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="px-2 py-0.5 bg-red-600 text-white font-mono font-bold text-[10px] rounded">
+                                {al.participant?.researchCode || 'VOLUNTÁRIO'}
+                              </span>
+                              <strong className="text-slate-900">
+                                {al.participant?.patient?.fullName || 'Participante'}
+                              </strong>
+                              <span className="text-[10px] text-slate-400">
+                                {al.createdAt ? new Date(al.createdAt).toLocaleString('pt-BR') : ''}
+                              </span>
+                            </div>
+                            <p className="text-slate-700 text-[11px] leading-snug">{al.description}</p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {waPhone && (
+                              <a
+                                href={`https://wa.me/${waPhone}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-lg font-bold text-[11px] transition"
+                              >
+                                WhatsApp
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleResolveClinicalAlert(al.id)}
+                              className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg font-bold text-[11px] transition cursor-pointer"
+                            >
+                              Resolver alerta
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+
             {/* Alerta de Retornos que Demandam Ação */}
             {(overdueVisits.length > 0 || dueNowVisits.length > 0) && (
               <div className="p-3 bg-amber-50/80 border border-amber-200/80 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs shadow-xs">
@@ -3452,8 +3601,8 @@ function DashboardContent() {
                                           </span>
                                         </button>
 
-                                        {/* Editar Dados */}
-                                        <div className="border-t border-slate-100 mt-1 pt-1">
+                                        {/* Editar Dados & Desistência CONSORT */}
+                                        <div className="border-t border-slate-100 mt-1 pt-1 space-y-0.5">
                                           <button
                                             type="button"
                                             onClick={() => {
@@ -3465,6 +3614,19 @@ function DashboardContent() {
                                             <Edit className="w-3.5 h-3.5 text-slate-500" />
                                             <span>Editar cadastro</span>
                                           </button>
+                                          {!isBlindedUser && (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setActiveRowMenu(null);
+                                                handleOpenReject(part);
+                                              }}
+                                              className="w-full px-3 py-2 text-left hover:bg-red-50 flex items-center gap-2 text-red-700 transition cursor-pointer"
+                                            >
+                                              <X className="w-3.5 h-3.5 text-red-600" />
+                                              <span>Desistência / Exclusão (CONSORT)</span>
+                                            </button>
+                                          )}
                                         </div>
                                       </div>
                                     )}
@@ -3770,6 +3932,60 @@ function DashboardContent() {
                 )}
               </div>
             </div>
+
+            {/* Registro CONSORT de Candidatos Excluídos e Desistências / Perdas de Seguimento */}
+            {excludedList.length > 0 && (
+              <div className="bg-white rounded-2xl shadow-xs border border-slate-200 overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-200 bg-red-50/40 flex justify-between items-center">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-800">
+                      Excluídos na triagem e perdas de seguimento (Registro CONSORT)
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Histórico auditável de não-elegibilidade ou descontinuação, com opção de reversão em caso de erro operacional.
+                    </p>
+                  </div>
+                  <span className="px-2.5 py-1 bg-red-100 text-red-800 rounded-full text-xs font-bold">
+                    {excludedList.length} registro(s)
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-50 text-slate-600 font-bold uppercase tracking-wider border-b border-slate-200">
+                      <tr>
+                        <th className="py-2.5 px-4">Código / Nome</th>
+                        <th className="py-2.5 px-3">Motivo registrado (CONSORT)</th>
+                        <th className="py-2.5 px-4 text-right">Ação</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {excludedList.map((exPart) => (
+                        <tr key={exPart.id} className="hover:bg-slate-50/60">
+                          <td className="py-2.5 px-4 whitespace-nowrap font-bold text-slate-800">
+                            <span className="px-2 py-0.5 bg-slate-200 text-slate-700 font-mono text-[11px] rounded mr-2">
+                              {exPart.researchCode}
+                            </span>
+                            {exPart.patient?.fullName}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600">
+                            {exPart.exclusionReason || 'Critério de exclusão / desistência registrada'}
+                          </td>
+                          <td className="py-2.5 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() => handleRestoreExcludedParticipant(exPart.id)}
+                              className="px-2.5 py-1 bg-slate-100 hover:bg-blue-50 text-blue-700 border border-slate-300 rounded-lg font-bold text-[11px] transition cursor-pointer"
+                            >
+                              Reintegrar à triagem
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -4891,8 +5107,8 @@ function DashboardContent() {
                 </button>
               </div>
 
-              {/* Seletor de Lateralidade para Boca Dividida (Split-Mouth) */}
-              {(studyProtocol.studyDesign === 'SPLIT_MOUTH' || availableStudyGroups.length >= 2) && (
+              {/* Seletor de Lateralidade para Boca Dividida (Exibido APENAS quando o desenho do estudo é SPLIT_MOUTH) */}
+              {studyProtocol.studyDesign === 'SPLIT_MOUTH' && (
                 <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="font-bold text-slate-800 text-xs flex items-center gap-1.5">
@@ -7373,15 +7589,44 @@ function DashboardContent() {
           };
         }).filter((f) => {
           if (f.parsedQuestions.length === 0) return false;
-          // Formulários destinados ao voluntário (PROMs/Questionários do Paciente) são respondidos no celular pelo paciente
-          const isPatientProm = Boolean(
-            f.description?.includes('Preenchido por: Paciente') ||
-            f.description?.toLowerCase().includes('proms') ||
-            f.description?.toLowerCase().includes('relatados pelo paciente')
+          const lowerT = f.title.toLowerCase();
+          const lowerD = (f.description || '').toLowerCase();
+          // Verificar no protocolo se este formulário é do paciente ou do pesquisador
+          const matchingProtoForm = (studyProtocol.forms || []).find(
+            (pf) =>
+              pf.title.toLowerCase().trim() === lowerT.trim() ||
+              lowerD.includes(`protocolformid: ${pf.id.toLowerCase()}`) ||
+              (pf.id === 'eva' && (lowerT.includes('eva') || lowerT.includes('sensibil'))) ||
+              ((pf.id === 'oes' || pf.id === 'eeo') && (lowerT.includes('oes') || lowerT.includes('eeo') || lowerT.includes('estética') || lowerT.includes('estetica'))) ||
+              (pf.id === 'ohip' && lowerT.includes('ohip')) ||
+              (pf.id === 'satisfaction' && lowerT.includes('satisfa')) ||
+              (pf.id === 'habits' && (lowerT.includes('hábito') || lowerT.includes('habito')))
           );
-          const isAssignedToThisSession = Boolean(protoSession?.forms?.includes(f.id));
-          // Só exibe na cadeira se for ficha de preenchimento clínico do pesquisador ou vinculada a esta sessão
-          return !isPatientProm || isAssignedToThisSession;
+          const isExplicitResearcher =
+            f.description?.includes('Preenchido por: Pesquisador') ||
+            matchingProtoForm?.respondent === 'RESEARCHER';
+          const isPatientProm =
+            !isExplicitResearcher &&
+            Boolean(
+              matchingProtoForm?.respondent === 'PATIENT' ||
+              f.description?.includes('Preenchido por: Paciente') ||
+              lowerD.includes('proms') ||
+              lowerD.includes('relatados pelo paciente') ||
+              lowerT.includes('ohip') ||
+              lowerT.includes('oes') ||
+              lowerT.includes('eeo') ||
+              lowerT.includes('estética orofacial') ||
+              lowerT.includes('satisfa') ||
+              lowerT.includes('hábito') ||
+              lowerT.includes('escala visual analógica de sensibilidade')
+            );
+          if (isPatientProm) return false;
+          const assignedIds = protoSession?.forms || [];
+          if (assignedIds.length === 0) return isExplicitResearcher;
+          return (
+            assignedIds.includes(f.id) ||
+            (matchingProtoForm ? assignedIds.includes(matchingProtoForm.id) : false)
+          );
         });
 
         const ribbonSteps = [
@@ -8886,9 +9131,9 @@ function DashboardContent() {
 
                 </div>
 
-                {/* Rodapé da Trilha com Navegação em Passos */}
-                <div className="p-4 sm:p-5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3 shrink-0">
-                  <div>
+                {/* Rodapé da Trilha com Navegação em Passos + Salvamento Rápido de 1 Clique em Qualquer Etapa */}
+                <div className="p-4 sm:p-5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
+                  <div className="flex items-center gap-2">
                     {sessionStep > 1 ? (
                       <button
                         type="button"
@@ -8907,9 +9152,39 @@ function DashboardContent() {
                         Cancelar
                       </button>
                     )}
+
+                    {currentSessionParticipant?.sessions?.some(
+                      (s) => s.sessionNumber === currentSessionForm.sessionNumber
+                    ) && (
+                      <button
+                        type="button"
+                        disabled={savingSession}
+                        onClick={() =>
+                          handleDeleteClinicalSession(
+                            currentSessionForm.participantId,
+                            currentSessionForm.sessionNumber
+                          )
+                        }
+                        className="px-3 py-2 bg-red-50 hover:bg-red-100 text-red-700 font-bold text-xs rounded-xl border border-red-200 transition cursor-pointer disabled:opacity-50"
+                        title="Excluir registro desta sessão caso tenha sido aberta ou salva por engano"
+                      >
+                        Excluir sessão
+                      </button>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2">
+                    {sessionStep < 4 && (
+                      <button
+                        type="submit"
+                        disabled={savingSession}
+                        className="px-4 py-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold text-xs rounded-xl transition disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer"
+                        title="Salvar imediatamente os dados já preenchidos sem precisar avançar todas as etapas"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>{savingSession ? 'Salvando...' : 'Salvar agora'}</span>
+                      </button>
+                    )}
                     {sessionStep < 4 ? (
                       <button
                         type="button"
@@ -10153,6 +10428,17 @@ function DashboardContent() {
           onOpenSession={(part, sessionNum) => {
             setShowDossierModal(false);
             openSessionEditor(part, sessionNum);
+          }}
+          onParticipantUpdated={(partId, updatedAnamnesisData) => {
+            setProject((prev) => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                participants: (prev.participants || []).map((p) =>
+                  p.id === partId ? { ...p, anamnesisData: updatedAnamnesisData } : p
+                ),
+              };
+            });
           }}
           isBlindedUser={isBlindedUser}
         />

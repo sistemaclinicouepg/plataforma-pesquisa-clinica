@@ -69,7 +69,8 @@ function PatientTcleContent() {
     const loadTCLE = async () => {
       try {
         setLoading(true);
-        const res = await fetch(`/api/tcle/participant/${participantId}`);
+        const searchQs = typeof window !== 'undefined' ? window.location.search : '';
+        const res = await fetch(`/api/tcle/participant/${participantId}${searchQs}`);
         if (res.ok) {
           const data = await res.json();
           if (isMounted) {
@@ -109,6 +110,67 @@ function PatientTcleContent() {
     };
   }, [participantId]);
 
+  // Coordenadas escaladas do Canvas (corrige desalinhamento touch em telas mobile onde CSS width != canvas.width)
+  const getScaledCanvasPos = (
+    canvas: HTMLCanvasElement,
+    e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>
+  ) => {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
+    const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+    const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
+    const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY;
+    return {
+      x: (clientX - rect.left) * scaleX,
+      y: (clientY - rect.top) * scaleY,
+    };
+  };
+
+  // Renderizador limpo de Markdown para o texto ético do TCLE/TALE (elimina ###, ** e --- crus na tela)
+  const renderFormattedMarkdown = (md?: string | null) => {
+    if (!md) return null;
+    const lines = md.split(/\r?\n/);
+    const renderInline = (text: string) => {
+      const parts = text.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g);
+      return parts.map((part, idx) => {
+        if (part.startsWith('**') && part.endsWith('**')) {
+          return <strong key={idx} className="font-bold text-slate-900">{part.slice(2, -2)}</strong>;
+        }
+        if (part.startsWith('*') && part.endsWith('*')) {
+          return <em key={idx} className="italic">{part.slice(1, -1)}</em>;
+        }
+        return <React.Fragment key={idx}>{part}</React.Fragment>;
+      });
+    };
+    return (
+      <div className="space-y-2.5">
+        {lines.map((rawLine, idx) => {
+          const line = rawLine.trim();
+          if (!line) return <div key={idx} className="h-1" />;
+          if (/^---+$/.test(line)) return <hr key={idx} className="border-slate-200 my-2" />;
+          if (line.startsWith('### ')) {
+            return <h3 key={idx} className="text-xs sm:text-sm font-bold text-slate-900 pt-2">{renderInline(line.slice(4))}</h3>;
+          }
+          if (line.startsWith('## ')) {
+            return <h2 key={idx} className="text-sm sm:text-base font-extrabold text-slate-900 pt-2">{renderInline(line.slice(3))}</h2>;
+          }
+          if (line.startsWith('# ')) {
+            return <h1 key={idx} className="text-base font-black text-slate-900 pt-2">{renderInline(line.slice(2))}</h1>;
+          }
+          if (line.startsWith('- ') || line.startsWith('* ')) {
+            return (
+              <div key={idx} className="flex items-start gap-2 pl-2">
+                <span className="text-blue-600 font-bold">•</span>
+                <span>{renderInline(line.slice(2))}</span>
+              </div>
+            );
+          }
+          return <p key={idx} className="leading-relaxed">{renderInline(line)}</p>;
+        })}
+      </div>
+    );
+  };
+
   // Funções do Canvas do Participante
   const startDrawing = (e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -117,9 +179,7 @@ function PatientTcleContent() {
     if (!ctx) return;
 
     setIsDrawing(true);
-    const rect = canvas.getBoundingClientRect();
-    const x = 'touches' in e ? e.touches[0].clientX - rect.left : e.clientX - rect.left;
-    const y = 'touches' in e ? e.touches[0].clientY - rect.top : e.clientY - rect.top;
+    const { x, y } = getScaledCanvasPos(canvas, e);
 
     ctx.beginPath();
     ctx.moveTo(x, y);
@@ -135,9 +195,7 @@ function PatientTcleContent() {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const rect = canvas.getBoundingClientRect();
-    const x = 'touches' in e ? e.touches[0].clientX - rect.left : e.clientX - rect.left;
-    const y = 'touches' in e ? e.touches[0].clientY - rect.top : e.clientY - rect.top;
+    const { x, y } = getScaledCanvasPos(canvas, e);
 
     ctx.lineTo(x, y);
     ctx.stroke();
@@ -165,9 +223,7 @@ function PatientTcleContent() {
     if (!ctx) return;
 
     setIsGuardianDrawing(true);
-    const rect = canvas.getBoundingClientRect();
-    const x = 'touches' in e ? e.touches[0].clientX - rect.left : e.clientX - rect.left;
-    const y = 'touches' in e ? e.touches[0].clientY - rect.top : e.clientY - rect.top;
+    const { x, y } = getScaledCanvasPos(canvas, e);
 
     ctx.beginPath();
     ctx.moveTo(x, y);
@@ -183,9 +239,7 @@ function PatientTcleContent() {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const rect = canvas.getBoundingClientRect();
-    const x = 'touches' in e ? e.touches[0].clientX - rect.left : e.clientX - rect.left;
-    const y = 'touches' in e ? e.touches[0].clientY - rect.top : e.clientY - rect.top;
+    const { x, y } = getScaledCanvasPos(canvas, e);
 
     ctx.lineTo(x, y);
     ctx.stroke();
@@ -386,10 +440,12 @@ function PatientTcleContent() {
         {/* Informações dos Pesquisadores e Ética */}
         <div className="bg-slate-50 border-b border-slate-200 p-4 text-xs space-y-1.5 text-slate-600">
           <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-1">
-            <p><strong>Pesquisadora Responsável:</strong> {tcle?.responsibleResearcher}</p>
-            <p className="text-[11px] text-blue-700 font-mono">
-              Tel: (42) 99946-5140 • robertinhamicheten@hotmail.com
-            </p>
+            <p><strong>Pesquisador(a) Responsável:</strong> {tcle?.responsibleResearcher}</p>
+            {tcle?.institution && (
+              <p className="text-[11px] text-blue-700 font-semibold">
+                {tcle.institution}
+              </p>
+            )}
           </div>
           {tcle?.advisor && <p><strong>Orientadora:</strong> {tcle.advisor}</p>}
           {tcle?.ethicsNumber && (
@@ -407,10 +463,12 @@ function PatientTcleContent() {
 
         {/* Corpo do Texto Completo do TCLE / TALE */}
         <main className="p-6 space-y-5 text-xs text-slate-700 leading-relaxed overflow-y-auto max-h-[42vh] border-b border-slate-200 bg-white">
-          <div className="whitespace-pre-line">
-            {isAssentMode && tcle?.assentContentMarkdown
-              ? tcle.assentContentMarkdown
-              : tcle?.contentMarkdown}
+          <div>
+            {renderFormattedMarkdown(
+              isAssentMode && tcle?.assentContentMarkdown
+                ? tcle.assentContentMarkdown
+                : tcle?.contentMarkdown
+            )}
           </div>
 
           {tcle?.ethicsContacts && (
@@ -432,7 +490,7 @@ function PatientTcleContent() {
               className="mt-0.5 w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500"
             />
             <span className="text-xs text-slate-800 font-medium leading-tight">
-              Declaro que li este Termo de Consentimento Livre e Esclarecido, tive oportunidade de fazer perguntas, todas as minhas dúvidas foram esclarecidas e <strong>concordo voluntariamente em participar</strong> desta pesquisa clínica.
+              Declaro que li este {isAssentMode ? 'Termo de Assentimento Livre e Esclarecido (TALE)' : 'Termo de Consentimento Livre e Esclarecido (TCLE)'}, tive oportunidade de fazer perguntas, todas as minhas dúvidas foram esclarecidas e <strong>concordo voluntariamente em participar</strong> desta pesquisa clínica.
             </span>
           </label>
 

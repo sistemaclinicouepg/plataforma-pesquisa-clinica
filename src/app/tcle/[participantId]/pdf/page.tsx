@@ -242,13 +242,41 @@ function TclePdfContent() {
           )}
         </div>
 
-        {/* Conteúdo Integral do Termo */}
-        <div className="text-xs sm:text-[13px] leading-relaxed text-slate-800 space-y-4 mb-8 text-justify">
-          <div className="whitespace-pre-line">
-            {isAssentDoc && consentForm.assentContentMarkdown
-              ? consentForm.assentContentMarkdown
-              : consentForm.contentMarkdown}
-          </div>
+        {/* Conteúdo Integral do Termo (Markdown Formatado) */}
+        <div className="text-xs sm:text-[13px] leading-relaxed text-slate-800 space-y-2.5 mb-8 text-justify">
+          {(() => {
+            const rawMd =
+              isAssentDoc && consentForm.assentContentMarkdown
+                ? consentForm.assentContentMarkdown
+                : consentForm.contentMarkdown || '';
+            const renderInline = (text: string) =>
+              text.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g).map((part, i) => {
+                if (part.startsWith('**') && part.endsWith('**')) {
+                  return <strong key={i} className="font-bold text-slate-900">{part.slice(2, -2)}</strong>;
+                }
+                if (part.startsWith('*') && part.endsWith('*')) {
+                  return <em key={i} className="italic">{part.slice(1, -1)}</em>;
+                }
+                return <span key={i}>{part}</span>;
+              });
+            return rawMd.split(/\r?\n/).map((rawLine, idx) => {
+              const line = rawLine.trim();
+              if (!line) return <div key={idx} className="h-1" />;
+              if (/^---+$/.test(line)) return <hr key={idx} className="border-slate-300 my-2" />;
+              if (line.startsWith('### ')) return <h3 key={idx} className="text-sm font-bold text-slate-900 pt-2">{renderInline(line.slice(4))}</h3>;
+              if (line.startsWith('## ')) return <h2 key={idx} className="text-base font-extrabold text-slate-900 pt-2">{renderInline(line.slice(3))}</h2>;
+              if (line.startsWith('# ')) return <h1 key={idx} className="text-lg font-black text-slate-900 pt-2">{renderInline(line.slice(2))}</h1>;
+              if (line.startsWith('- ') || line.startsWith('* ')) {
+                return (
+                  <div key={idx} className="flex items-start gap-2 pl-2">
+                    <span className="font-bold">•</span>
+                    <span>{renderInline(line.slice(2))}</span>
+                  </div>
+                );
+              }
+              return <p key={idx}>{renderInline(line)}</p>;
+            });
+          })()}
         </div>
 
         {/* Declaração de Aquiescência Oficial */}
@@ -257,14 +285,14 @@ function TclePdfContent() {
             Declaração do Participante:
           </p>
           <p className="italic text-slate-700 leading-normal">
-            &ldquo;Declaro que li este Termo de Consentimento Livre e Esclarecido; tive oportunidade de fazer perguntas; todas as minhas dúvidas foram esclarecidas; fui informado(a) sobre os objetivos, procedimentos, riscos, benefícios e meus direitos; recebi informações suficientes para decidir livremente e concordo voluntariamente em participar desta pesquisa. Também declaro estar ciente de que poderei retirar meu consentimento a qualquer momento, sem sofrer qualquer prejuízo.&rdquo;
+            &ldquo;Declaro que li este {isAssentDoc ? 'Termo de Assentimento Livre e Esclarecido (TALE)' : 'Termo de Consentimento Livre e Esclarecido (TCLE)'}; tive oportunidade de fazer perguntas; todas as minhas dúvidas foram esclarecidas; fui informado(a) sobre os objetivos, procedimentos, riscos, benefícios e meus direitos; recebi informações suficientes para decidir livremente e concordo voluntariamente em participar desta pesquisa. Também declaro estar ciente de que poderei retirar meu consentimento a qualquer momento, sem sofrer qualquer prejuízo.&rdquo;
           </p>
         </div>
 
         {/* Área de Assinaturas e Carimbo Criptográfico */}
         <div className="border-t-2 border-slate-900 pt-6 space-y-6">
           
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 items-end">
+          <div className={`grid grid-cols-1 ${isMinor ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-6 items-end`}>
             {/* Assinatura do Participante */}
             <div className="text-center font-sans">
               <div className="h-20 flex items-center justify-center border-b border-slate-400 mb-2">
@@ -286,45 +314,43 @@ function TclePdfContent() {
               </p>
             </div>
 
-            {/* Assinatura do Responsável Legal (se aplicável) ou Pesquisador */}
+            {/* Assinatura do Responsável Legal (quando menor de idade / TALE) */}
+            {isMinor && (
+              <div className="text-center font-sans">
+                <div className="h-20 flex items-center justify-center border-b border-slate-400 mb-2">
+                  {existingSignature?.guardianSignatureData ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={existingSignature.guardianSignatureData}
+                      alt="Assinatura do Responsável Legal"
+                      className="max-h-16 max-w-full object-contain"
+                    />
+                  ) : (
+                    <span className="text-xs text-slate-400 italic font-mono">[Aguardando Assinatura do Responsável]</span>
+                  )}
+                </div>
+                <p className="text-xs font-bold text-slate-900">
+                  {existingSignature?.guardianName || 'Nome do Responsável Legal'}
+                </p>
+                <p className="text-[10px] text-slate-500 font-mono">
+                  CPF: {existingSignature?.guardianCpf || '---'} ({existingSignature?.guardianRelationship || 'Responsável'})
+                </p>
+                <p className="text-[10px] text-slate-500">Assinatura do Responsável Legal pelo Menor</p>
+              </div>
+            )}
+
+            {/* Assinatura do Pesquisador Responsável (sempre presente tanto no TCLE quanto no TALE) */}
             <div className="text-center font-sans">
               <div className="h-20 flex items-center justify-center border-b border-slate-400 mb-2">
-                {existingSignature?.guardianSignatureData ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={existingSignature.guardianSignatureData}
-                    alt="Assinatura do Responsável Legal"
-                    className="max-h-16 max-w-full object-contain"
-                  />
-                ) : isMinor ? (
-                  <span className="text-xs text-slate-400 italic font-mono">[Aguardando Assinatura do Responsável]</span>
-                ) : (
-                  <div className="text-center">
-                    <p className="text-xs font-bold text-slate-800">{consentForm.responsibleResearcher}</p>
-                    <p className="text-[10px] text-slate-500">Pesquisadora Responsável UEPG</p>
-                  </div>
-                )}
+                <div className="text-center">
+                  <p className="text-xs font-bold text-slate-800">{consentForm.responsibleResearcher}</p>
+                  <p className="text-[10px] text-slate-500">Pesquisador(a) Responsável</p>
+                </div>
               </div>
-
-              {isMinor ? (
-                <>
-                  <p className="text-xs font-bold text-slate-900">
-                    {existingSignature?.guardianName || 'Nome do Responsável Legal'}
-                  </p>
-                  <p className="text-[10px] text-slate-500 font-mono">
-                    CPF: {existingSignature?.guardianCpf || '---'} ({existingSignature?.guardianRelationship || 'Responsável'})
-                  </p>
-                  <p className="text-[10px] text-slate-500">Assinatura do Responsável Legal pelo Menor</p>
-                </>
-              ) : (
-                <>
-                  <p className="text-xs font-bold text-slate-900">{consentForm.responsibleResearcher}</p>
-                  <p className="text-[10px] text-slate-500">Pesquisadora Responsável • UEPG</p>
-                  <p className="text-[9px] text-slate-400 font-sans">
-                    Tel: (42) 99946-5140 • robertinhamicheten@hotmail.com
-                  </p>
-                </>
-              )}
+              <p className="text-xs font-bold text-slate-900">{consentForm.responsibleResearcher}</p>
+              <p className="text-[10px] text-slate-500">
+                Pesquisador(a) Responsável • {consentForm.institution || 'UEPG'}
+              </p>
             </div>
           </div>
 

@@ -123,14 +123,20 @@ export async function POST(req: Request) {
               const questionsList = Array.isArray(pf.questions) && pf.questions.length > 0
                 ? pf.questions
                 : ((PRESET_FORM_QUESTIONS as any)[pf.id] || []);
+              const respondentTag = pf.respondent === 'RESEARCHER' ? 'Pesquisador' : 'Paciente';
+              const freqTag = pf.frequencyDescription || (pf.frequency ? getFrequencyLabel(pf.frequency) : 'Conforme protocolo');
+              const baseDesc = pf.description ? String(pf.description).trim() : 'Instrumento eCRF';
+              const fullDesc = baseDesc.includes('Preenchido por:')
+                ? baseDesc
+                : `${baseDesc} | Preenchido por: ${respondentTag} | Frequência: ${freqTag} | ProtocolFormId: ${pf.id}`;
 
               await prisma.form.create({
                 data: {
                   projectId: newProject.id,
                   title: String(pf.title).trim(),
-                  description: pf.description ? String(pf.description).trim() : null,
+                  description: fullDesc,
                   questionsJson: JSON.stringify(questionsList),
-                  expirationHours: 24,
+                  expirationHours: 48,
                   allowLate: true,
                 },
               });

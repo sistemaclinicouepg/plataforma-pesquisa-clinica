@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { checkProjectPermission } from '@/lib/auth';
+import { PRESET_FORM_QUESTIONS, getFrequencyLabel } from '@/lib/studyProtocol';
 
 export async function GET(
   req: Request,
@@ -83,20 +84,30 @@ export async function GET(
     );
     const isBlinded = currentMember?.isBlinded ?? false;
 
-    // Se for cego, remove a informação de 'group' (ex: qual gel ou grupo recebeu)
+    // Se for avaliador cego: oculta o grupo alocado, notas livres de intervenção do operador e trilha de auditoria
     const sanitizedParticipants = project.participants.map((p) => {
       if (isBlinded) {
+        const blindedSessions = (p.sessions || []).map((s) => {
+          // Preserva apenas tag oculta de cor (COLOR_DATA) para permitir aferição cega de cor sem vazar anotações do operador
+          const colorMatch = (s.notes || '').match(/<!--\s*COLOR_DATA:[\s\S]*?-->/);
+          return {
+            ...s,
+            operatorName: null,
+            notes: colorMatch ? colorMatch[0] : null,
+          };
+        });
         return {
           ...p,
           group: 'OCULTO (Avaliador Cego)',
+          sessions: blindedSessions,
         };
       }
       return p;
     });
 
-    // Buscar todas as ações da trilha de auditoria (estudo + ações centrais)
+    // Buscar ações da trilha de auditoria apenas para coordenadores/admins NÃO cegos
     let auditLogs: any[] = [];
-    if (canViewAudit) {
+    if (canViewAudit && !isBlinded) {
       auditLogs = await prisma.auditLog.findMany({
         where: {
           OR: [
@@ -169,6 +180,77 @@ export async function PATCH(
       where: { id },
       data: dataToUpdate,
     });
+
+    // Sincronizar formulários habilitados no protocolo eCRF com a tabela Form do banco
+    if (typeof anamnesisTemplate !== 'undefined') {
+      try {
+        const parsedTpl =
+          typeof anamnesisTemplate === 'string'
+            ? JSON.parse(anamnesisTemplate)
+            : anamnesisTemplate;
+        const protocolForms = parsedTpl?.studyProtocol?.forms;
+        if (Array.isArray(protocolForms)) {
+          const existingForms = await prisma.form.findMany({
+            where: { projectId: id },
+            include: { _count: { select: { responses: true } } },
+          });
+
+          for (const pf of protocolForms) {
+            if (!pf || !pf.enabled || !pf.title || pf.id === 'anamnesis' || pf.id === 'odontogram') {
+              continue;
+            }
+            const cleanTitle = String(pf.title).trim();
+            const questionsList =
+              Array.isArray(pf.questions) && pf.questions.length > 0
+                ? pf.questions
+                : ((PRESET_FORM_QUESTIONS as any)[pf.id] || []);
+            const respondentTag = pf.respondent === 'RESEARCHER' ? 'Pesquisador' : 'Paciente';
+            const freqTag =
+              pf.frequencyDescription ||
+              (pf.frequency ? getFrequencyLabel(pf.frequency) : 'Conforme protocolo');
+            const baseDesc = pf.description ? String(pf.description).trim() : 'Instrumento eCRF';
+            const fullDesc = baseDesc.includes('Preenchido por:')
+              ? baseDesc
+              : `${baseDesc} | Preenchido por: ${respondentTag} | Frequência: ${freqTag} | ProtocolFormId: ${pf.id}`;
+
+            const match = existingForms.find(
+              (ef) =>
+                ef.title.toLowerCase().trim() === cleanTitle.toLowerCase() ||
+                (ef.description || '').includes(`ProtocolFormId: ${pf.id}`)
+            );
+
+            if (!match) {
+              await prisma.form.create({
+                data: {
+                  projectId: id,
+                  title: cleanTitle,
+                  description: fullDesc,
+                  questionsJson: JSON.stringify(questionsList),
+                  expirationHours: 48,
+                  allowLate: true,
+                },
+              });
+            } else if (match._count.responses === 0 && questionsList.length > 0) {
+              await prisma.form.update({
+                where: { id: match.id },
+                data: {
+                  title: cleanTitle,
+                  description: fullDesc,
+                  questionsJson: JSON.stringify(questionsList),
+                },
+              });
+            } else if (!(match.description || '').includes('Preenchido por:')) {
+              await prisma.form.update({
+                where: { id: match.id },
+                data: { description: fullDesc },
+              });
+            }
+          }
+        }
+      } catch (syncErr) {
+        console.warn('Aviso ao sincronizar formulários do protocolo no PATCH:', syncErr);
+      }
+    }
 
     return NextResponse.json({ success: true, project: updated });
   } catch (error) {

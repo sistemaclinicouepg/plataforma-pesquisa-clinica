@@ -98,7 +98,7 @@ export async function POST(
 
     const resolveScore = (incoming: unknown, existingVal: number | null) => {
       if (incoming === undefined) return existingVal;
-      if (incoming === null || incoming === '') return existingVal !== null ? existingVal : null;
+      if (incoming === null || incoming === '') return null;
       const n = Number(incoming);
       return isNaN(n) ? existingVal : n;
     };
@@ -219,20 +219,43 @@ export async function POST(
         alertType = 'GINGIVAL_BURNING';
       }
 
-      await prisma.clinicalAlert.create({
-        data: {
-          projectId: participant.projectId,
+      const alertDesc = `[Alerta Consultório Sessão ${sessionNumber}] Registrada sensibilidade severa EVA ${maxPain}/10 (${maxPainMoment}) ou irritação gengival ${session.gingivalIrritation} durante atendimento.`;
+      const existingPendingAlert = await prisma.clinicalAlert.findFirst({
+        where: {
           participantId: id,
           sessionId: session.id,
-          severity: isCritical ? 'CRITICAL' : 'SEVERE',
-          alertType,
-          painScore: maxPain > 0 ? maxPain : null,
-          gingivalSensation: session.gingivalIrritation,
-          timePoint: maxPainMoment,
-          description: `[Alerta Consultório Sessão ${sessionNumber}] Registrada sensibilidade severa EVA ${maxPain}/10 (${maxPainMoment}) ou irritação gengival ${session.gingivalIrritation} durante atendimento.`,
           status: 'PENDING',
         },
       });
+
+      if (existingPendingAlert) {
+        await prisma.clinicalAlert.update({
+          where: { id: existingPendingAlert.id },
+          data: {
+            severity: isCritical ? 'CRITICAL' : 'SEVERE',
+            alertType,
+            painScore: maxPain > 0 ? maxPain : null,
+            gingivalSensation: session.gingivalIrritation,
+            timePoint: maxPainMoment,
+            description: alertDesc,
+          },
+        });
+      } else {
+        await prisma.clinicalAlert.create({
+          data: {
+            projectId: participant.projectId,
+            participantId: id,
+            sessionId: session.id,
+            severity: isCritical ? 'CRITICAL' : 'SEVERE',
+            alertType,
+            painScore: maxPain > 0 ? maxPain : null,
+            gingivalSensation: session.gingivalIrritation,
+            timePoint: maxPainMoment,
+            description: alertDesc,
+            status: 'PENDING',
+          },
+        });
+      }
     }
 
     return NextResponse.json({ success: true, session });
@@ -240,6 +263,80 @@ export async function POST(
     console.error('Erro ao salvar sessão clínica:', error);
     return NextResponse.json(
       { error: 'Erro ao registrar sessão clínica.' },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(
+  req: Request,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const { id } = await params;
+    const { searchParams } = new URL(req.url);
+    const sessionNumberParam = searchParams.get('sessionNumber');
+
+    if (!sessionNumberParam) {
+      return NextResponse.json(
+        { error: 'O número da sessão (sessionNumber) é obrigatório para exclusão.' },
+        { status: 400 }
+      );
+    }
+
+    const participant = await prisma.participant.findUnique({
+      where: { id },
+      select: { projectId: true, researchCode: true },
+    });
+
+    if (!participant) {
+      return NextResponse.json({ error: 'Participante não encontrado.' }, { status: 404 });
+    }
+
+    const auth = await checkProjectPermission(participant.projectId, false);
+    if (!auth.authorized) {
+      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    }
+
+    const existing = await prisma.clinicalSession.findFirst({
+      where: {
+        participantId: id,
+        sessionNumber: Number(sessionNumberParam),
+      },
+    });
+
+    if (!existing) {
+      return NextResponse.json({ error: 'Sessão clínica não encontrada.' }, { status: 404 });
+    }
+
+    await prisma.clinicalAlert.deleteMany({ where: { sessionId: existing.id } });
+    await prisma.clinicalSession.delete({ where: { id: existing.id } });
+
+    await prisma.auditLog.create({
+      data: {
+        projectId: participant.projectId,
+        entityType: 'ClinicalSession',
+        entityId: existing.id,
+        action: 'DELETE',
+        changedBy: auth.user.name || auth.user.email,
+        userEmail: auth.user.email,
+        fieldName: `Sessão ${sessionNumberParam}`,
+        oldValue: JSON.stringify({
+          sessionDate: existing.sessionDate,
+          shadeRight: existing.shadeRight,
+          shadeLeft: existing.shadeLeft,
+          painScore0h: existing.painScore0h,
+        }),
+        newValue: null,
+        reason: `Exclusão de registro acidental da Sessão ${sessionNumberParam} (${participant.researchCode}).`,
+      },
+    });
+
+    return NextResponse.json({ success: true });
+  } catch (error) {
+    console.error('Erro ao excluir sessão clínica:', error);
+    return NextResponse.json(
+      { error: 'Erro ao excluir sessão clínica.' },
       { status: 500 }
     );
   }
